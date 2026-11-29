@@ -1819,10 +1819,14 @@ Rules:
         SystemMessage(content="You're a seasoned viral social media & SEO strategist for National Geographic."),
         HumanMessage(content=prompt),
     ]
-    response = llm.invoke(messages)
-    caption = response.content.strip()
-    caption = re.sub(r"<[^>]+>", "", caption)
-    caption = re.sub(r"[*_~`]", "", caption)
+    try:
+        response = llm.invoke(messages)
+        caption = response.content.strip()
+        caption = re.sub(r"<[^>]+>", "", caption)
+        caption = re.sub(r"[*_~`]", "", caption)
+    except Exception as e:
+        print(f"⚠️ Caption generation failed ({e}); using fallback caption.")
+        caption = f"{title}\n\n{narration}\n\n#wildlife #nature #documentary #shorts #reels"
     if len(caption) > 4990:
         caption = caption[:4990].rsplit(" ", 1)[0] + "…"
     return caption.strip()
