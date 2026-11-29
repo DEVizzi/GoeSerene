@@ -1847,9 +1847,13 @@ Return only the title. No HTML. No Markdown. No quotation marks.
         SystemMessage(content="You are a viral, factually accurate wildlife documentary headline writer."),
         HumanMessage(content=prompt),
     ]
-    response = llm.invoke(messages)
-    clean_title = re.sub(r"<[^>]+>", "", response.content.splitlines()[0].strip())
-    clean_title = re.sub(r"[*_~`\"'“”]", "", clean_title).strip()
+    try:
+        response = llm.invoke(messages)
+        clean_title = re.sub(r"<[^>]+>", "", response.content.splitlines()[0].strip())
+        clean_title = re.sub(r"[*_~`\"'“”]", "", clean_title).strip()
+    except Exception as e:
+        print(f"⚠️ Title generation failed ({e}); using fallback title.")
+        clean_title = ""
     if topic:
         topic_tokens = [w for w in re.findall(r"[a-z]+", topic.lower()) if len(w) > 2]
         low_title = clean_title.lower()
