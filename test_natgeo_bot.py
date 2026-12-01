@@ -742,6 +742,19 @@ class TestGeoSereneUpgrades(unittest.TestCase):
         self.assertEqual(rc, 0)
         mock_run.assert_not_called()
 
+    def test_base_hashtags_swap_for_earth_weather_topics(self):
+        for geo in ("volcano lava", "aurora borealis", "lightning storm", "glacier", "waterfall", "sandstorm", "bioluminescent waves"):
+            self.assertEqual(natGeo_bot._base_topic_hashtags(geo), ["#nature", "#earthfacts"], geo)
+        for animal in ("orca", "bengal tiger", "coral reef", "snow leopard", "clouded leopard"):
+            self.assertEqual(natGeo_bot._base_topic_hashtags(animal), ["#wildlife", "#animalfacts"], animal)
+
+        ig_geo = natGeo_bot._build_default_ig_caption("volcano lava", "Molten River")
+        self.assertIn("#nature #earthfacts", ig_geo)
+        self.assertNotIn("#animalfacts", ig_geo)
+        yt_geo = natGeo_bot._build_default_yt_description("lightning storm", "Sky Bolt", "Fast plasma bolt.")
+        self.assertIn("#nature #earthfacts", yt_geo)
+        self.assertNotIn("#animalfacts", yt_geo)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2470,6 +2470,28 @@ Strict Output Rules:
     return fallback
 
 
+EARTH_WEATHER_TOPIC_KEYWORDS = (
+    "aurora", "borealis", "volcano", "volcanic", "lava", "magma", "eruption", "geyser",
+    "lightning", "thunder", "storm", "supercell", "tornado", "hurricane", "cyclone", "sandstorm",
+    "glacier", "iceberg", "avalanche", "waterfall", "canyon", "earthquake", "tsunami",
+    "bioluminescent", "waves", "desert", "dune", "rainforest", "eclipse", "meteor",
+    "nebula", "mountain", "cave", "sinkhole", "wildfire",
+)
+
+
+def _is_earth_weather_topic(topic: str) -> bool:
+    """Returns True for geology, weather, ocean-phenomenon, or sky topics (non-animal)."""
+    low = (topic or "").lower()
+    return any(re.search(rf"\b{re.escape(k)}", low) for k in EARTH_WEATHER_TOPIC_KEYWORDS)
+
+
+def _base_topic_hashtags(topic: str) -> list:
+    """Returns domain-appropriate core hashtags (`#nature #earthfacts` vs `#wildlife #animalfacts`)."""
+    if _is_earth_weather_topic(topic):
+        return ["#nature", "#earthfacts"]
+    return ["#wildlife", "#animalfacts"]
+
+
 def _topic_hashtag(topic: str) -> str:
     slug = re.sub(r"[^a-z0-9]", "", (topic or "").lower())
     return f"#{slug}" if len(slug) >= 3 else "#wildlife"
@@ -2478,7 +2500,7 @@ def _topic_hashtag(topic: str) -> str:
 def _build_default_ig_caption(topic: str, title: str, first_comment: str = "") -> str:
     subj = (topic or "nature").strip()
     q = first_comment or f"Would you get close to a wild {subj}? YES or NO 👇"
-    tags = list(dict.fromkeys([_topic_hashtag(subj), "#wildlife", "#animalfacts", "#naturelovers", "#geoserene"]))[:5]
+    tags = list(dict.fromkeys([_topic_hashtag(subj)] + _base_topic_hashtags(subj) + ["#naturelovers", "#geoserene"]))[:5]
     return (
         f"{title} 🤯\n"
         f"{q}\n\n"
@@ -2490,7 +2512,7 @@ def _build_default_ig_caption(topic: str, title: str, first_comment: str = "") -
 
 def _build_default_yt_description(topic: str, title: str, narration: str, credit_line: str = "") -> str:
     subj = (topic or "nature").strip()
-    tags = list(dict.fromkeys([_topic_hashtag(subj), "#wildlife", "#animalfacts", "#GeoSerene"]))[:4]
+    tags = list(dict.fromkeys([_topic_hashtag(subj)] + _base_topic_hashtags(subj) + ["#GeoSerene"]))[:4]
     parts = [
         f"{title} — {narration}",
         "",
@@ -2505,6 +2527,7 @@ def _build_default_yt_description(topic: str, title: str, narration: str, credit
 
 def generate_caption_from_narration(narration: str, title: str, topic: str = "") -> str:
     subj_tag = _topic_hashtag(topic) if topic else "#wildlife"
+    base_str = " ".join(_base_topic_hashtags(topic))
     prompt = f"""
 You're a viral 2025/2026 Instagram Reels growth strategist for @geoserene.
 
@@ -2517,7 +2540,7 @@ Craft a high-reach, DM-share-optimized Instagram Reels caption:
 2. COMMENT TRIGGER: A crisp 1-word answer question ("YES or NO?", "1–10?", "Could you survive?").
 3. Blank line, then a fun **DM-share line** starting with "📤 Send this to the friend who..."
 4. Save/follow line: "🔖 Save & follow @geoserene for daily wild discoveries."
-5. Blank line, then **EXACTLY 5** focused space-separated hashtags (start with {subj_tag} #wildlife #animalfacts and 2 tight niche tags — NEVER spam 10+ hashtags, NO #reels or #shorts).
+5. Blank line, then **EXACTLY 5** focused space-separated hashtags (start with {subj_tag} {base_str} and 2 tight niche tags — NEVER spam 10+ hashtags, NO #reels or #shorts).
 
 Rules:
 - 100% consistent with NARRATION facts. No markdown (*, _, `) or HTML. Under 900 characters.
@@ -2678,7 +2701,8 @@ def generate_viral_reel_package(
                 clean_t = re.sub(r"[^a-z0-9]", "", str(t).lower())
                 if len(clean_t) >= 3 and clean_t not in ("reels", "shorts", "fyp", "viral"):
                     extra_tags.append(f"#{clean_t}")
-            ig_tags = list(dict.fromkeys([subj_tag, "#wildlife", "#animalfacts"] + extra_tags + ["#naturelovers", "#geoserene"]))[:5]
+            base_tags = _base_topic_hashtags(topic)
+            ig_tags = list(dict.fromkeys([subj_tag] + base_tags + extra_tags + ["#naturelovers", "#geoserene"]))[:5]
             ig_caption = (
                 f"{ig_hook}\n"
                 f"{first_comment}\n\n"
@@ -2689,13 +2713,18 @@ def generate_viral_reel_package(
 
             yt_tags_raw = pkg.get("yt_tags") if isinstance(pkg.get("yt_tags"), list) else []
             topic_words = [w.lower() for w in re.findall(r"[a-zA-Z]+", topic) if len(w) > 2]
+            yt_fallback_tags = (
+                ["nature", "earth facts", "geology", "planet earth", "documentary", "geoserene"]
+                if _is_earth_weather_topic(topic)
+                else ["wildlife", "animal facts", "nature facts", "documentary", "wild animals", "geoserene"]
+            )
             yt_tags = list(dict.fromkeys(
                 topic_words
                 + [topic.lower(), f"{topic.lower()} facts"]
                 + [re.sub(r"[<>,]", "", str(x).strip().lower())[:30] for x in yt_tags_raw if str(x).strip()]
-                + ["wildlife", "animal facts", "nature facts", "documentary", "wild animals", "geoserene"]
+                + yt_fallback_tags
             ))[:15]
-            yt_hashtags = list(dict.fromkeys([subj_tag, "#wildlife", "#animalfacts", "#GeoSerene"]))[:4]
+            yt_hashtags = list(dict.fromkeys([subj_tag] + base_tags + ["#GeoSerene"]))[:4]
             yt_desc_lines = [
                 f"{title} — {narration}",
                 "",
