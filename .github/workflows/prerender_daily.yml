@@ -1,0 +1,142 @@
+name: Pre-Render Daily Reel (Off-Peak)
+
+# Pre-renders the NEXT daily GeoSerene Reel (`prerender-YYYY-MM-DD`) during off-peak hours when
+# Gemini is quiet, saving QA-verified `reel.mp4` + `reel.json` (with SHA-256 checksum) to a GitHub
+# pre-release WITHOUT uploading anything or touching `history.txt` / `publish_state.json`.
+#
+# Why 4 staggered off-beat crons? GitHub Actions public-repo `schedule` queues routinely lag +6 to +14h.
+# Spacing crons from 15:17 UTC to 03:13 UTC ensures one lands overnight/morning IST well before `post.yml`
+# publishes strictly at 6:30 PM IST (13:00 UTC). Every run after the first exits in ~3 seconds.
+on:
+  schedule:
+    - cron: "17 15 * * *"   # 15:17 UTC (8:47 PM IST prev eve -> ~4:47 AM IST under +8h lag)
+    - cron: "23 19 * * *"   # 19:23 UTC (12:53 AM IST -> ~8:53 AM IST under +8h lag)
+    - cron: "19 23 * * *"   # 23:19 UTC (4:49 AM IST -> backup)
+    - cron: "13 3 * * *"    # 03:13 UTC (8:43 AM IST -> final morning backup)
+
+  workflow_dispatch:
+    inputs:
+      force_rerender:
+        description: "Delete and re-render even if prerender-YYYY-MM-DD already exists"
+        required: false
+        type: boolean
+        default: false
+      topic:
+        description: "Optional wildlife/nature topic override (blank = auto high-virality rotation)"
+        required: false
+        type: string
+        default: ""
+      target_date:
+        description: "Optional explicit YYYY-MM-DD IST target date (blank = next upcoming 6:30 PM IST drop)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: geoserene-prerender
+  cancel-in-progress: false
+
+jobs:
+  prerender:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+      TARGET_IST: "18:30"
+      FORCE_RERENDER: ${{ github.event_name == 'workflow_dispatch' && (inputs.force_rerender == true || inputs.force_rerender == 'true') && 'true' || 'false' }}
+      INPUT_TOPIC: ${{ github.event.inputs.topic || '' }}
+      INPUT_TARGET_DATE: ${{ github.event.inputs.target_date || '' }}
+      GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+      PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+      COVERR_API_URL: ${{ secrets.COVERR_API_URL }}
+      COVERR_API_KEY: ${{ secrets.COVERR_API_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fast pre-check (skip if next IST Reel is already pre-rendered, < 3s)
+        id: check
+        run: |
+          ARGS=(scripts/schedule_prerender.py check-prerender --target-ist "$TARGET_IST")
+          if [ -n "$INPUT_TARGET_DATE" ]; then
+            ARGS+=(--date "$INPUT_TARGET_DATE")
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Skip notice
+        if: steps.check.outputs.exists == 'true' && env.FORCE_RERENDER != 'true'
+        env:
+          PRERENDER_TAG: ${{ steps.check.outputs.prerender_tag }}
+        run: |
+          echo "Pre-render release '${PRERENDER_TAG}' already exists; nothing to do."
+
+      - name: Set up Python
+        if: steps.check.outputs.exists != 'true' || env.FORCE_RERENDER == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install Python dependencies
+        if: steps.check.outputs.exists != 'true' || env.FORCE_RERENDER == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install ffmpeg (IPv4 fast path + retries)
+        if: steps.check.outputs.exists != 'true' || env.FORCE_RERENDER == 'true'
+        timeout-minutes: 8
+        run: |
+          if which ffmpeg && which ffprobe; then ffmpeg -version | head -1; exit 0; fi
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"
+          for i in 1 2 3; do
+            sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -y -q --no-install-recommends ffmpeg fonts-dejavu-core && break
+            echo "apt attempt $i failed; retrying in 5s"; sleep 5
+          done
+          ffmpeg -version | head -1 && ffprobe -version | head -1
+
+      - name: Pre-render & QA-verify next Reel (no upload, state/history untouched)
+        id: render
+        if: steps.check.outputs.exists != 'true' || env.FORCE_RERENDER == 'true'
+        env:
+          TARGET_DATE_IST: ${{ steps.check.outputs.target_date_ist }}
+        run: |
+          ARGS=(--mode reel --prerender-only --out-dir output/prerender --target-date "$TARGET_DATE_IST")
+          if [ -n "$INPUT_TOPIC" ]; then
+            ARGS+=(--topic "$INPUT_TOPIC")
+          fi
+          python natGeo_bot.py "${ARGS[@]}"
+
+      - name: Upload pre-rendered bundle to GitHub pre-release
+        if: steps.check.outputs.exists != 'true' || env.FORCE_RERENDER == 'true'
+        env:
+          PRERENDER_TAG: ${{ steps.check.outputs.prerender_tag }}
+        run: |
+          ARGS=(scripts/schedule_prerender.py upload-prerender --mp4 output/prerender/reel.mp4 --tag "$PRERENDER_TAG")
+          if [ "$FORCE_RERENDER" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Upload Reel QA Preview (frames + scorecard)
+        if: always() && (steps.render.outcome == 'success' || steps.render.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-qa-preview
+          path: |
+            qa_artifacts/hook_01s.jpg
+            qa_artifacts/mid.jpg
+            qa_artifacts/end.jpg
+            qa_artifacts/reel_qa_report.json
+          retention-days: 7
+          if-no-files-found: ignore

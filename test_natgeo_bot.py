@@ -1,10 +1,15 @@
+import contextlib
+import datetime as dt
+import io
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 import natGeo_bot
+from scripts import schedule_prerender
 
 
 class TestGeoSereneUpgrades(unittest.TestCase):
@@ -512,12 +517,15 @@ class TestGeoSereneUpgrades(unittest.TestCase):
         fake_yt.channels.return_value.list.return_value.execute.return_value = {
             "items": [{"snippet": {"title": "Geo Serene"}}]
         }
+        buf = io.StringIO()
         with patch.object(natGeo_bot, "IG_ACCESS_TOKEN", "EAA_expired_token"), \
              patch.object(natGeo_bot, "IG_USER_ID", "17841400000000000"), \
              patch("natGeo_bot.requests.get", return_value=fake_dbg), \
-             patch("natGeo_bot.authenticate_youtube", return_value=fake_yt):
+             patch("natGeo_bot.authenticate_youtube", return_value=fake_yt), \
+             contextlib.redirect_stdout(buf):
             rc = natGeo_bot.check_platform_tokens()
         self.assertEqual(rc, 1)
+        self.assertIn("INVALID", buf.getvalue())
 
     def test_generate_viral_reel_package_produces_platform_native_copy(self):
         payload = json.dumps({
@@ -579,6 +587,160 @@ class TestGeoSereneUpgrades(unittest.TestCase):
         self.assertTrue(ok, reason)
         self.assertEqual(rep["width"], 1080)
         mock_aud.assert_called_once_with(os.path.join(tempfile.gettempdir(), "final.mp4"), probe_ok)
+
+    def test_schedule_ist_window_and_next_prerender_date(self):
+        # 2:00 AM IST -> too_early for 18:30 IST (window opens at 14:15 IST)
+        t_2am = dt.datetime(2026, 12, 2, 2, 0, tzinfo=schedule_prerender.IST)
+        status, _, _ = schedule_prerender.evaluate_publish_window("18:30", now=t_2am)
+        self.assertEqual(status, "too_early")
+        self.assertEqual(schedule_prerender.next_prerender_date_ist("18:30", now=t_2am), "2026-12-02")
+
+        # 15:00 IST -> inside hold window ("wait")
+        t_3pm = dt.datetime(2026, 12, 2, 15, 0, tzinfo=schedule_prerender.IST)
+        status, _, delta = schedule_prerender.evaluate_publish_window("18:30", now=t_3pm)
+        self.assertEqual(status, "wait")
+        self.assertEqual(int(delta), 210 * 60)
+
+        # 18:45 IST -> live window ("now")
+        t_645pm = dt.datetime(2026, 12, 2, 18, 45, tzinfo=schedule_prerender.IST)
+        status, _, _ = schedule_prerender.evaluate_publish_window("18:30", now=t_645pm)
+        self.assertEqual(status, "now")
+        self.assertIsNone(schedule_prerender.next_youtube_publish_at("18:30", now=t_645pm))
+
+        # 20:00 IST -> too_late (cutoff 19:30 IST), pre-render rolls to next IST day
+        t_8pm = dt.datetime(2026, 12, 2, 20, 0, tzinfo=schedule_prerender.IST)
+        status, _, _ = schedule_prerender.evaluate_publish_window("18:30", now=t_8pm)
+        self.assertEqual(status, "too_late")
+        self.assertEqual(schedule_prerender.next_prerender_date_ist("18:30", now=t_8pm), "2026-12-03")
+        self.assertEqual(
+            schedule_prerender.next_youtube_publish_at("18:30", now=t_8pm),
+            "2026-12-03T13:00:00Z",
+        )
+
+        # Tag validation blocks shell/path traversal characters
+        self.assertEqual(schedule_prerender.validate_tag("prerender-2026-12-02"), "prerender-2026-12-02")
+        with self.assertRaises(ValueError):
+            schedule_prerender.validate_tag("prerender-2026-12-02;rm -rf /")
+
+    def test_verify_staged_reel_bundle_detects_checksum_tampering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "reel.mp4"
+            meta = Path(tmp) / "reel.json"
+            mp4.write_bytes(b"fake-mp4-stream-bytes")
+            manifest = {
+                "topic": "snow leopard",
+                "title": "The Ghost Cat Of The Himalayas",
+                "narration": "Snow leopards leap fifty feet in a single bound.",
+                "ig_caption": "Caption text #snowleopard",
+                "yt_description": "YT description text",
+                "mp4_sha256": schedule_prerender.file_sha256(mp4),
+            }
+            meta.write_text(json.dumps(manifest), encoding="utf-8")
+            ok, reason, loaded = schedule_prerender.verify_staged_reel_bundle(mp4)
+            self.assertTrue(ok, reason)
+            self.assertEqual(loaded["topic"], "snow leopard")
+
+            mp4.write_bytes(b"tampered-mp4-bytes")
+            ok2, reason2, _ = schedule_prerender.verify_staged_reel_bundle(mp4)
+            self.assertFalse(ok2)
+            self.assertIn("SHA-256", reason2)
+
+    def test_upload_video_to_youtube_sets_private_publish_at(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = os.path.join(tmp, "doc.mp4")
+            with open(mp4, "wb") as fh:
+                fh.write(b"0" * 32)
+            fake_req = MagicMock()
+            fake_req.next_chunk.return_value = (None, {"id": "yt123"})
+            fake_yt = MagicMock()
+            fake_yt.videos.return_value.insert.return_value = fake_req
+            with patch("natGeo_bot.authenticate_youtube", return_value=fake_yt), \
+                 patch("natGeo_bot.MediaFileUpload", return_value=MagicMock()):
+                vid = natGeo_bot.upload_video_to_youtube(
+                    mp4, "Title", "Desc", publish_at="2026-12-06T13:00:00Z",
+                )
+            self.assertEqual(vid, "yt123")
+            sent_body = fake_yt.videos.return_value.insert.call_args.kwargs["body"]
+            self.assertEqual(sent_body["status"]["privacyStatus"], "private")
+            self.assertEqual(sent_body["status"]["publishAt"], "2026-12-06T13:00:00Z")
+
+            with self.assertRaises(ValueError):
+                natGeo_bot.upload_video_to_youtube(
+                    mp4, "Title", "Desc", privacy_status="unlisted", publish_at="2026-12-06T13:00:00Z",
+                )
+
+    def test_run_reel_pipeline_reuses_staged_bundle_and_holds_for_630pm_ist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "reel.mp4"
+            meta = Path(tmp) / "reel.json"
+            mp4.write_bytes(b"staged-reel-bytes")
+            manifest = {
+                "topic": "orca",
+                "title": "Why Even Great Whites Fear The Orca",
+                "hook_banner": "4X BIGGER BRAIN",
+                "hook_style": "shock_stat",
+                "narration": "Orcas hunt great whites with precision.",
+                "ig_caption": "Great whites vanish for months.",
+                "yt_description": "Orca biology facts.",
+                "yt_tags": ["orca", "wildlife"],
+                "first_comment": "YES or NO?",
+                "primary_url": "https://cdn.example.com/orca1.mp4",
+                "video_urls": ["https://cdn.example.com/orca1.mp4", "https://cdn.example.com/orca2.mp4"],
+                "source": "pexels",
+                "clip_count": 2,
+                "top_vision_score": 9,
+                "rendered_info": {"duration": 18.0},
+                "qa_summary": "2 clip(s), vision=9/10",
+                "mp4_sha256": schedule_prerender.file_sha256(mp4),
+            }
+            meta.write_text(json.dumps(manifest), encoding="utf-8")
+            state = {}
+            target_dt = dt.datetime(2026, 12, 2, 18, 30, tzinfo=schedule_prerender.IST)
+            with patch("natGeo_bot.fetch_and_download_reel_clips") as mock_fetch, \
+                 patch("natGeo_bot.ensure_long_lived_ig_token"), \
+                 patch("natGeo_bot.init_reel_upload", return_value=("cid_99", "https://rupload.facebook.com/x")), \
+                 patch("natGeo_bot.upload_reel_video"), \
+                 patch("natGeo_bot.wait_for_media_container") as mock_wait_ig, \
+                 patch("natGeo_bot.publish_media_container", return_value={"id": "ig_55"}) as mock_pub_ig, \
+                 patch("natGeo_bot.get_media_permalink", return_value="https://www.instagram.com/reel/abc/"), \
+                 patch("natGeo_bot.post_instagram_comment"), \
+                 patch("natGeo_bot.upload_video_to_youtube", return_value="yt_77"), \
+                 patch("natGeo_bot.post_youtube_comment"), \
+                 patch("natGeo_bot.save_video_to_history") as mock_hist, \
+                 patch("natGeo_bot.save_reel_qa_bundle"), \
+                 patch("natGeo_bot.generate_tweet_from_video", return_value="tweet"), \
+                 patch("natGeo_bot.post_to_twitter_text_only"), \
+                 patch("natGeo_bot.save_publish_state"), \
+                 patch.object(schedule_prerender, "evaluate_publish_window", return_value=("wait", target_dt, 180.0)), \
+                 patch.object(schedule_prerender, "sleep_until", return_value=175.0) as mock_sleep, \
+                 patch.object(schedule_prerender, "delete_prerender_release", return_value=True) as mock_del, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                res = natGeo_bot.run_reel_pipeline(
+                    state,
+                    staged_mp4=str(mp4),
+                    prerender_tag="prerender-2026-12-02",
+                    target_ist="18:30",
+                )
+            mock_fetch.assert_not_called()
+            mock_wait_ig.assert_called_once_with("cid_99")
+            mock_sleep.assert_called_once()
+            mock_pub_ig.assert_called_once_with("cid_99")
+            self.assertEqual(mock_hist.call_count, 2)
+            mock_del.assert_called_once_with("prerender-2026-12-02")
+            self.assertTrue(res["from_staged"])
+            self.assertTrue(res["instagram_ok"])
+            self.assertTrue(res["youtube_short_ok"])
+
+    def test_main_enforce_window_exits_cleanly_off_hours(self):
+        t_2am = dt.datetime(2026, 12, 2, 18, 30, tzinfo=schedule_prerender.IST)
+        with patch("natGeo_bot.load_publish_state", return_value={}), \
+             patch("natGeo_bot.run_reel_pipeline") as mock_run, \
+             patch("natGeo_bot._write_step_summary"), \
+             patch.object(schedule_prerender, "evaluate_publish_window", return_value=("too_early", t_2am, 59400.0)), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = natGeo_bot.main(["--mode", "auto", "--target-ist", "18:30", "--enforce-window"])
+        self.assertEqual(rc, 0)
+        mock_run.assert_not_called()
 
 
 if __name__ == "__main__":

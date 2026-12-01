@@ -3,6 +3,7 @@
 myvoiceoverbot-*.json
 client_secret*.json
 videos/
+output/
 qa_artifacts/
 logs/
 voiceover.mp3

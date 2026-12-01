@@ -1,11 +1,23 @@
 name: Auto NatGeo Reel & YouTube Documentary Bot
 
+# Strict 1x/Day Dual-Platform Publisher targeting 6:30 PM IST (13:00 UTC):
+# - Reuses the off-peak pre-rendered, QA-verified bundle (`prerender-YYYY-MM-DD` from `prerender_daily.yml`)
+#   and skips `apt-get install ffmpeg` on Reel-only staged runs for a fast, reliable ~6:30 PM IST launch.
+# - Automatically falls back to a full live render if the pre-render is missing, invalid, or `--topic` is set.
+# - 6 staggered off-beat crons span 21:47 UTC -> 12:37 UTC to absorb GitHub Actions public-repo cron delays
+#   (observed +8h to +14.5h) AND zero-lag normal days.
+# - Fast stdlib pre-check exits in ~3s if today's IST/UTC posts are already published OR if the runner woke
+#   outside the strict [14:15 IST, 19:30 IST] window (never dumps a Reel live at 2 AM IST!).
+# - Runners waking inside [14:15 IST, 18:30 IST] hold cleanly before installing dependencies, prepare the
+#   Instagram resumable container just before 6:30 PM IST, and release IG + YT together right at 6:30 PM IST.
 on:
   schedule:
-    # Strictly ONCE per day at peak global engagement overlap (avoids :00/:30 GitHub cron queue delays):
-    # 13:17 UTC -> publishes ~13:22-13:30 UTC = 7:00 PM IST (India evening peak) / 9:30 AM EDT / 2:30 PM BST
-    # Enforces strictly 1 video/day on Instagram (@geoserene) and 1 video/day on YouTube (@GeoSerene).
-    - cron: "17 13 * * *"
+    - cron: "47 21 * * *"   # 21:47 UTC (3:17 AM IST) -> absorbs +11h to +16h queue lag
+    - cron: "13 1 * * *"    # 01:13 UTC (6:43 AM IST) -> absorbs +7.5h to +12.5h queue lag
+    - cron: "19 5 * * *"    # 05:19 UTC (10:49 AM IST) -> absorbs +3.5h to +8.5h queue lag
+    - cron: "23 9 * * *"    # 09:23 UTC (2:53 PM IST) -> absorbs +0h to +4.5h lag
+    - cron: "11 11 * * *"   # 11:11 UTC (4:41 PM IST) -> backup (+0h to +2.5h lag)
+    - cron: "37 12 * * *"   # 12:37 UTC (6:07 PM IST) -> tight backup (+0h to +1h lag)
 
   workflow_dispatch:
     inputs:
@@ -30,10 +42,15 @@ on:
         default: false
         type: boolean
       topic:
-        description: "Optional wildlife/nature topic override (blank = auto high-virality rotation)"
+        description: "Optional wildlife/nature topic override (blank = auto/staged high-virality rotation)"
         required: false
         default: ""
         type: string
+      wait_for_630pm_ist:
+        description: "Hold publish strictly inside [14:15, 19:30] IST for 6:30 PM IST (always true on scheduled runs)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -45,10 +62,16 @@ concurrency:
 jobs:
   poetrybot:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 315
 
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+      TARGET_IST: "18:30"
+      INPUT_MODE: ${{ github.event.inputs.mode || 'auto' }}
+      INPUT_FORCE: ${{ github.event_name == 'workflow_dispatch' && (inputs.force == true || inputs.force == 'true') && 'true' || 'false' }}
+      INPUT_FORCE_LONG: ${{ github.event_name == 'workflow_dispatch' && (inputs.force_long == true || inputs.force_long == 'true') && 'true' || 'false' }}
+      INPUT_TOPIC: ${{ github.event.inputs.topic || '' }}
+      WAIT_FOR_TARGET: ${{ github.event_name == 'schedule' && 'true' || ((inputs.wait_for_630pm_ist == true || inputs.wait_for_630pm_ist == 'true') && 'true' || 'false') }}
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
       IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
       IG_USER_ID: ${{ secrets.IG_USER_ID }}
@@ -67,26 +90,122 @@ jobs:
       YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
       YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
       YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
       PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: true
 
+      - name: Fast pre-check (duplicate guard + strict 6:30 PM IST window, < 3s)
+        id: gate
+        run: |
+          if [ "$INPUT_MODE" = "dry-run" ]; then
+            echo "should_run=true" | tee -a "$GITHUB_OUTPUT"
+            echo "reason=dry_run" | tee -a "$GITHUB_OUTPUT"
+            echo "window_status=now" | tee -a "$GITHUB_OUTPUT"
+            echo "has_prerender=false" | tee -a "$GITHUB_OUTPUT"
+            echo "is_sunday_utc=false" | tee -a "$GITHUB_OUTPUT"
+            echo "yt_today=0" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ARGS=(scripts/schedule_prerender.py check-daily --target-ist "$TARGET_IST")
+          if [ "$WAIT_FOR_TARGET" != "true" ]; then
+            ARGS+=(--bypass-window)
+          fi
+          if [ "$INPUT_FORCE" = "true" ] || [ "$INPUT_FORCE_LONG" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Skip notice
+        if: steps.gate.outputs.should_run != 'true'
+        env:
+          GATE_REASON: ${{ steps.gate.outputs.reason }}
+          GATE_NOW_IST: ${{ steps.gate.outputs.now_ist }}
+          GATE_TARGET_IST: ${{ steps.gate.outputs.target_ist }}
+        run: |
+          echo "Skipping publish: reason=${GATE_REASON} now_ist=${GATE_NOW_IST} target_ist=${GATE_TARGET_IST}"
+
+      - name: Hold until 6:30 PM IST prep window (before setup/install)
+        id: hold
+        if: steps.gate.outputs.should_run == 'true' && env.INPUT_MODE != 'dry-run' && env.WAIT_FOR_TARGET == 'true' && steps.gate.outputs.window_status == 'wait'
+        env:
+          HAS_PRE: ${{ steps.gate.outputs.has_prerender }}
+          IS_SUNDAY: ${{ steps.gate.outputs.is_sunday_utc }}
+          YT_TODAY: ${{ steps.gate.outputs.yt_today }}
+        run: |
+          NEEDS_LONG="false"
+          if [ "$INPUT_MODE" = "long" ] || [ "$INPUT_FORCE_LONG" = "true" ]; then
+            NEEDS_LONG="true"
+          elif [ "$INPUT_MODE" = "auto" ] && [ "$IS_SUNDAY" = "true" ] && [ "$YT_TODAY" = "0" ]; then
+            NEEDS_LONG="true"
+          fi
+          if [ "$HAS_PRE" = "true" ] && [ "$NEEDS_LONG" = "false" ] && [ -z "$INPUT_TOPIC" ]; then
+            LEAD_S=300   # 5m early (6:25 PM IST): staged MP4 ready, skips ffmpeg apt install
+          else
+            LEAD_S=960   # 16m early (6:14 PM IST): buffer for ffmpeg apt install + fallback/long render
+          fi
+          echo "Pre-render ready=${HAS_PRE}, needs_long=${NEEDS_LONG}; waking ${LEAD_S}s before ${TARGET_IST} IST."
+          python3 scripts/schedule_prerender.py wait-daily --target-ist "$TARGET_IST" --lead-seconds "$LEAD_S"
+
+      - name: Refresh main and re-check duplicate guard after hold
+        id: recheck
+        if: steps.gate.outputs.should_run == 'true' && env.INPUT_MODE != 'dry-run'
+        run: |
+          git pull --ff-only origin main || true
+          ARGS=(scripts/schedule_prerender.py check-daily --target-ist "$TARGET_IST" --bypass-window)
+          if [ "$INPUT_FORCE" = "true" ] || [ "$INPUT_FORCE_LONG" = "true" ]; then
+            ARGS+=(--force)
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Download pre-rendered Reel if staged (fallback to live render on miss)
+        id: staged
+        if: steps.gate.outputs.should_run == 'true' && env.INPUT_MODE != 'dry-run' && steps.recheck.outputs.should_run == 'true'
+        env:
+          PRERENDER_TAG: ${{ steps.recheck.outputs.prerender_tag }}
+        run: |
+          if [ "$INPUT_MODE" = "long" ] || [ -n "$INPUT_TOPIC" ]; then
+            echo "Skipping staged Reel download (mode=${INPUT_MODE}, topic_override=$([ -n "$INPUT_TOPIC" ] && echo yes || echo no))."
+            echo "has_staged=false" | tee -a "$GITHUB_OUTPUT"
+            echo "staged_mp4=" | tee -a "$GITHUB_OUTPUT"
+            echo "prerender_tag=" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/schedule_prerender.py download-prerender --dest-dir output/staged --tag "$PRERENDER_TAG"
+
       - name: Set up Python
+        if: steps.gate.outputs.should_run == 'true' && (env.INPUT_MODE == 'dry-run' || steps.recheck.outputs.should_run == 'true')
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
 
       - name: Install Python dependencies
+        if: steps.gate.outputs.should_run == 'true' && (env.INPUT_MODE == 'dry-run' || steps.recheck.outputs.should_run == 'true')
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Install ffmpeg (IPv4 fast path + retries)
+      - name: Install ffmpeg (only when rendering live, dry-run, or Sunday long-form)
+        if: >-
+          steps.gate.outputs.should_run == 'true' &&
+          (
+            env.INPUT_MODE == 'dry-run' ||
+            (
+              steps.recheck.outputs.should_run == 'true' &&
+              (
+                steps.staged.outputs.has_staged != 'true' ||
+                env.INPUT_MODE == 'long' ||
+                env.INPUT_FORCE_LONG == 'true' ||
+                (env.INPUT_MODE == 'auto' && steps.recheck.outputs.is_sunday_utc == 'true' && steps.recheck.outputs.yt_today == '0')
+              )
+            )
+          )
         timeout-minutes: 8
         run: |
           if which ffmpeg && which ffprobe; then ffmpeg -version | head -1; exit 0; fi
@@ -98,15 +217,16 @@ jobs:
           ffmpeg -version | head -1 && ffprobe -version | head -1
 
       - name: Run unit tests
+        if: steps.gate.outputs.should_run == 'true' && (env.INPUT_MODE == 'dry-run' || steps.recheck.outputs.should_run == 'true')
         run: python -m unittest -v test_natgeo_bot.py
 
       - name: Run GeoSerene Dual-Platform Reels + Long-Form YouTube Engine
         id: run_bot
+        if: steps.gate.outputs.should_run == 'true' && (env.INPUT_MODE == 'dry-run' || steps.recheck.outputs.should_run == 'true')
         env:
-          INPUT_MODE: ${{ github.event.inputs.mode || 'auto' }}
-          INPUT_FORCE: ${{ github.event.inputs.force || 'false' }}
-          INPUT_FORCE_LONG: ${{ github.event.inputs.force_long || 'false' }}
-          INPUT_TOPIC: ${{ github.event.inputs.topic || '' }}
+          HAS_STAGED: ${{ steps.staged.outputs.has_staged || 'false' }}
+          STAGED_MP4: ${{ steps.staged.outputs.staged_mp4 || '' }}
+          PRERENDER_TAG: ${{ steps.staged.outputs.prerender_tag || '' }}
         run: |
           EXTRA_ARGS=()
           if [ "$INPUT_FORCE" = "true" ]; then
@@ -118,10 +238,19 @@ jobs:
           if [ -n "$INPUT_TOPIC" ]; then
             EXTRA_ARGS+=(--topic "$INPUT_TOPIC")
           fi
+          if [ "$HAS_STAGED" = "true" ] && [ -n "$STAGED_MP4" ]; then
+            EXTRA_ARGS+=(--from-staged "$STAGED_MP4")
+            if [ -n "$PRERENDER_TAG" ]; then
+              EXTRA_ARGS+=(--prerender-tag "$PRERENDER_TAG")
+            fi
+          fi
+          if [ "$WAIT_FOR_TARGET" = "true" ] && [ "$INPUT_MODE" != "dry-run" ]; then
+            EXTRA_ARGS+=(--target-ist "$TARGET_IST" --enforce-window)
+          fi
           python natGeo_bot.py --mode "$INPUT_MODE" "${EXTRA_ARGS[@]}"
 
       - name: Upload Reel QA Preview (frames + scorecard)
-        if: always()
+        if: always() && (steps.run_bot.outcome == 'success' || steps.run_bot.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: reel-qa-preview
@@ -134,7 +263,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Commit updated history & publish state (always, even on partial platform failure)
-        if: always()
+        if: always() && (steps.run_bot.outcome == 'success' || steps.run_bot.outcome == 'failure') && env.INPUT_MODE != 'dry-run'
         run: |
           git config user.name "GitHub Actions Bot"
           git config user.email "actions@github.com"

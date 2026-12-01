@@ -6,12 +6,13 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 try:
@@ -1088,16 +1089,21 @@ def save_reel_qa_bundle(final_video_path: str, qa_report: dict, out_dir: str = "
         os.makedirs(dest, exist_ok=True)
         safe_video = _resolve_repo_path(final_video_path)
         dur = float((qa_report.get("rendered") or {}).get("duration") or 18.0)
-        for name, ts in (("hook_01s.jpg", min(1.0, dur * 0.1)), ("mid.jpg", dur * 0.5), ("end.jpg", max(0.5, dur - 1.2))):
-            out_jpg = os.path.join(dest, name)
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-ss", f"{ts:.2f}", "-i", safe_video,
-                    "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "3", out_jpg,
-                ],
-                capture_output=True, timeout=20, check=False,
-            )
+        if dur >= 10.0:
+            samples = (("hook_01s.jpg", 1.0), ("mid.jpg", 4.6), ("end.jpg", 8.0))
+        else:
+            samples = (("hook_01s.jpg", min(1.0, dur * 0.1)), ("mid.jpg", dur * 0.5), ("end.jpg", max(0.5, dur - 1.2)))
+        if shutil.which("ffmpeg") and os.path.isfile(safe_video):
+            for name, ts in samples:
+                out_jpg = os.path.join(dest, name)
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                        "-ss", f"{ts:.2f}", "-i", safe_video,
+                        "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "3", out_jpg,
+                    ],
+                    capture_output=True, timeout=20, check=False,
+                )
         report_path = os.path.join(dest, "reel_qa_report.json")
         with open(report_path, "w", encoding="utf-8") as f:
             json.dump(qa_report, f, indent=2, ensure_ascii=False)
@@ -1747,20 +1753,38 @@ def upload_video_to_youtube(
     category_id: str = "15",
     privacy_status: str = "public",
     max_attempts: int = 3,
+    publish_at: str = None,
 ) -> str:
     """
     Uploads a video (Short or >8-min Long-Form Horizontal) to YouTube using chunked
     resumable upload with automatic exponential-backoff retries on transient 5xx/network errors.
+    When `publish_at` (RFC3339 UTC timestamp) is supplied, uploads as `private` with `publishAt`
+    so YouTube flips the video public natively at the scheduled time.
     """
     safe_video = _resolve_repo_path(video_path)
     if not os.path.isfile(safe_video):
         raise FileNotFoundError(f"Video not found: {safe_video}")
+
+    sched_at = None
+    effective_privacy = privacy_status
+    if publish_at:
+        from scripts import schedule_prerender as _sched
+        sched_at = _sched.validate_rfc3339(publish_at)
+        if str(privacy_status).strip().lower() == "unlisted":
+            raise ValueError("publish_at cannot be combined with privacy_status='unlisted'; YouTube requires privacyStatus='private'.")
+        effective_privacy = "private"
 
     clean_title = re.sub(r"[<>]", "", title.strip().replace("\n", " "))[:100] or "GeoSerene Wildlife Documentary"
     clean_desc = re.sub(r"[<>]", "", (description or "").strip())[:4950]
     clean_tags = [re.sub(r"[<>]", "", str(t).strip()) for t in (tags or []) if str(t).strip()][:25]
 
     youtube = authenticate_youtube()
+    status_body = {
+        "privacyStatus": effective_privacy,
+        "selfDeclaredMadeForKids": False,
+    }
+    if sched_at:
+        status_body["publishAt"] = sched_at
     body = {
         "snippet": {
             "title": clean_title,
@@ -1768,10 +1792,7 @@ def upload_video_to_youtube(
             "tags": clean_tags,
             "categoryId": category_id,
         },
-        "status": {
-            "privacyStatus": privacy_status,
-            "selfDeclaredMadeForKids": False,
-        },
+        "status": status_body,
     }
 
     last_err = None
@@ -2107,18 +2128,32 @@ def _today_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def _today_ist() -> str:
+    return (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+
+
+def _matches_today(item: dict, today_utc: str, today_ist: str) -> bool:
+    if not isinstance(item, dict):
+        return False
+    d_utc = str(item.get("date") or str(item.get("ts") or "")[:10])
+    d_ist = str(item.get("ist_date") or "")
+    return d_utc == today_utc or (bool(d_ist) and d_ist == today_ist)
+
+
 def long_videos_uploaded_today(state: dict) -> int:
     today = _today_utc()
-    return sum(1 for item in (state.get("long_videos") or []) if str(item.get("date")) == today)
+    today_ist = _today_ist()
+    return sum(1 for item in (state.get("long_videos") or []) if _matches_today(item, today, today_ist))
 
 
 def instagram_posts_today(state: dict) -> int:
-    """Returns how many Instagram Reels have already been published on the current UTC date."""
+    """Returns how many Instagram Reels have already been published on the current UTC/IST date."""
     today = _today_utc()
+    today_ist = _today_ist()
     return sum(
         1
         for item in (state.get("recent_reels") or [])
-        if str(item.get("date") or str(item.get("ts") or "")[:10]) == today
+        if _matches_today(item, today, today_ist)
         and bool(item.get("instagram_url"))
     )
 
@@ -2126,19 +2161,20 @@ def instagram_posts_today(state: dict) -> int:
 def youtube_posts_today(state: dict) -> int:
     """
     Returns total videos (Shorts + Long-Form Horizontal + Backfills) published to YouTube
-    on the current UTC date so YouTube strictly obeys the 1-video-per-day rule.
+    on the current UTC/IST date so YouTube strictly obeys the 1-video-per-day rule.
     """
     today = _today_utc()
+    today_ist = _today_ist()
     shorts_today = sum(
         1
         for item in (state.get("recent_reels") or [])
-        if str(item.get("date") or str(item.get("ts") or "")[:10]) == today
+        if _matches_today(item, today, today_ist)
         and bool(item.get("youtube_short_url"))
     )
     backfills_today = sum(
         1
         for item in (state.get("backfilled_youtube") or [])
-        if str(item.get("date") or str(item.get("ts") or "")[:10]) == today
+        if _matches_today(item, today, today_ist)
     )
     return shorts_today + long_videos_uploaded_today(state) + backfills_today
 
@@ -2595,7 +2631,7 @@ def generate_viral_reel_package(
         'Sentence 5: sharp loop/payoff or debate question. Plain English only: NO emojis, NO markdown, NO ellipses (...).",\n'
         '  "hook_banner": "3 to 5 PUNCHY words (max 28 chars) displayed on-screen at 0-2.8s for silent scrollers (e.g. \'360° VISION PREDATOR\', \'BOILS WATER IN 1 PUNCH\'). NO emojis.",\n'
         '  "title": "Curiosity-gap title, 4 to 8 words, strictly <= 52 chars, naming the subject. NO #shorts, NO quotes, NO clichés like \'The Extraordinary Wild\'.",\n'
-        '  "ig_hook": "1 punchy Instagram caption first line (<= 100 chars, max 1 emoji) that creates curiosity.",\n'
+        '  "ig_hook": "1 bold DECLARATIVE curiosity statement for the Instagram caption first line (<= 100 chars, max 1 emoji). Must NOT be a question so it does not duplicate first_comment.",\n'
         '  "share_prompt": "1 playful DM-share prompt starting with \'Send this to the friend who...\' (<= 95 chars).",\n'
         '  "first_comment": "1 fun, easy-to-answer debate/poll question about this specific subject (YES/NO, 1-10, or pick A vs B, <= 120 chars, 1 emoji).",\n'
         '  "niche_tags": ["2 lowercase single-word hashtags without # specific to this animal/habitat, e.g. oceanlife, apex"],\n'
@@ -4058,17 +4094,24 @@ def backfill_pending_youtube_reels(state: dict) -> str:
     return yt_url
 
 
-def run_reel_pipeline(
+def prerender_reel_bundle(
     state: dict,
-    upload_instagram: bool = True,
-    upload_youtube: bool = True,
+    out_dir: str = "output/prerender",
     topic_override: str = "",
+    target_ist_date: str = "",
 ) -> dict:
     """
-    Generates one QA-verified, viral multi-cut vertical 9:16 Reel with broadcast narration (-14 LUFS),
-    kinetic captions, platform-native IG/YT packaging, post-render fail-closed QA gate, and auto first
-    comments, publishing to Instagram Reels and/or YouTube Shorts (respecting 1-post/day per channel).
+    Off-peak pre-render mode: runs full QA-gated discovery, viral package generation, Edge-TTS,
+    FFmpeg assembly, and post-render quality verification, writing `<out_dir>/reel.mp4` and
+    `<out_dir>/reel.json` (with SHA-256 checksum) WITHOUT uploading or mutating `history.txt` /
+    `publish_state.json`.
     """
+    from pathlib import Path
+    from scripts import schedule_prerender as _sched
+
+    dest_dir = _resolve_repo_path(out_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+
     recent_topics = {
         str(r.get("topic") or "").strip().lower()
         for r in (state.get("recent_reels") or [])[-14:]
@@ -4078,10 +4121,11 @@ def run_reel_pipeline(
         target_clips=REEL_TARGET_CLIPS,
         exclude_topics=recent_topics,
         topic_override=topic_override,
-        record_history=True,
+        record_history=False,
     )
     random_query = bundle["topic"]
     video_paths = bundle["video_paths"]
+    video_urls = list(bundle.get("video_urls") or [bundle["primary_url"]])
     video_url = bundle["primary_url"]
     metadata = bundle["primary_metadata"]
     clip_reports = bundle["clip_reports"]
@@ -4104,13 +4148,14 @@ def run_reel_pipeline(
     )
     narration = pkg["narration"]
     title = pkg["title"]
+    yt_title = re.sub(r"#(?:shorts|reels)\b", "", title, flags=re.IGNORECASE).strip()[:95]
     hook_banner = pkg["hook_banner"]
     ig_caption = pkg["ig_caption"]
     yt_description = pkg["yt_description"]
     tags_list = pkg["yt_tags"]
     first_comment = pkg["first_comment"]
     hook_style = pkg.get("hook_style", "")
-    print(f"🏷️ Generated Title: {title} | Hook Banner: {hook_banner} | Style: {hook_style}")
+    print(f"🏷️ Generated Title: {yt_title} | Hook Banner: {hook_banner} | Style: {hook_style}")
     print(f"💬 First Comment Trigger: {first_comment}")
 
     voiceover_path, subtitle_path = synthesize_text(
@@ -4127,13 +4172,200 @@ def run_reel_pipeline(
 
     ok_final, reason_final, rendered_info = verify_rendered_reel_quality(final_video_path, min_duration_s=10.0)
     if not ok_final:
-        raise RuntimeError(f"❌ Post-render Reel QA gate rejected upload: {reason_final}")
+        raise RuntimeError(f"❌ Post-render Reel QA gate rejected pre-render: {reason_final}")
     qa_summary = (
         f"{len(video_paths)} clip(s), vision={top_vision_score}/10, "
         f"{rendered_info['width']}x{rendered_info['height']}@{rendered_info['fps']}fps, "
         f"{rendered_info['duration']:.1f}s, {rendered_info['bit_rate_kbps']}kbps, {rendered_info['size_mb']}MB"
     )
-    print(f"✅ Post-render Reel QA PASS: {qa_summary}")
+    print(f"✅ Post-render Reel QA PASS (pre-render): {qa_summary}")
+
+    staged_mp4 = os.path.join(dest_dir, "reel.mp4")
+    staged_json = os.path.join(dest_dir, "reel.json")
+    if os.path.realpath(final_video_path) != os.path.realpath(staged_mp4):
+        shutil.copy2(final_video_path, staged_mp4)
+    mp4_sha256 = _sched.file_sha256(Path(staged_mp4))
+    resolved_date = (target_ist_date or "").strip() or _sched.next_prerender_date_ist()
+    created_utc = datetime.now(timezone.utc).isoformat()
+
+    manifest = {
+        "target_ist_date": resolved_date,
+        "created_utc": created_utc,
+        "topic": random_query,
+        "title": yt_title,
+        "hook_banner": hook_banner,
+        "hook_style": hook_style,
+        "visual_hook": visual_hook,
+        "narration": narration,
+        "ig_caption": ig_caption,
+        "yt_description": yt_description,
+        "yt_tags": tags_list,
+        "first_comment": first_comment,
+        "primary_url": video_url,
+        "video_urls": video_urls,
+        "source": metadata.get("source", ""),
+        "clip_count": len(video_paths),
+        "clip_reports": clip_reports,
+        "top_vision_score": top_vision_score,
+        "rendered_info": rendered_info,
+        "qa_summary": qa_summary,
+        "mp4_sha256": mp4_sha256,
+    }
+    with open(staged_json, "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2, ensure_ascii=False)
+
+    save_reel_qa_bundle(staged_mp4, {
+        "topic": random_query,
+        "title": yt_title,
+        "hook_banner": hook_banner,
+        "hook_style": hook_style,
+        "visual_hook": visual_hook,
+        "narration": narration,
+        "first_comment": first_comment,
+        "ig_caption": ig_caption,
+        "yt_description": yt_description,
+        "clips": clip_reports,
+        "rendered": rendered_info,
+        "target_ist_date": resolved_date,
+        "prerender_only": True,
+        "mp4_sha256": mp4_sha256,
+        "created_utc": created_utc,
+    })
+    print(f"📦 Pre-render bundle saved: {staged_mp4} (sha256={mp4_sha256[:12]}…) + {staged_json}")
+    return {
+        "target_ist_date": resolved_date,
+        "topic": random_query,
+        "title": yt_title,
+        "hook_banner": hook_banner,
+        "hook_style": hook_style,
+        "qa_summary": qa_summary,
+        "mp4_path": staged_mp4,
+        "json_path": staged_json,
+        "mp4_sha256": mp4_sha256,
+    }
+
+
+def run_reel_pipeline(
+    state: dict,
+    upload_instagram: bool = True,
+    upload_youtube: bool = True,
+    topic_override: str = "",
+    staged_mp4: str = "",
+    prerender_tag: str = "",
+    target_ist: str = "",
+) -> dict:
+    """
+    Generates (or reuses a SHA-256 verified off-peak pre-rendered) viral multi-cut vertical 9:16
+    Reel with broadcast narration (-14 LUFS), kinetic captions, platform-native IG/YT packaging,
+    post-render fail-closed QA gate, and auto first comments, publishing to Instagram Reels and/or
+    YouTube Shorts (respecting 1-post/day per channel and optional strict 6:30 PM IST release gate).
+    """
+    from pathlib import Path
+    from scripts import schedule_prerender as _sched
+
+    used_staged = False
+    staged_video_urls = []
+    if staged_mp4:
+        try:
+            safe_staged = _resolve_repo_path(staged_mp4)
+            ok_staged, staged_reason, meta = _sched.verify_staged_reel_bundle(Path(safe_staged))
+        except Exception as exc:
+            ok_staged, staged_reason, meta = False, _redact_secrets(exc), None
+        if ok_staged and meta is not None:
+            used_staged = True
+            final_video_path = safe_staged
+            random_query = str(meta["topic"])
+            title = str(meta["title"])
+            hook_banner = str(meta.get("hook_banner") or "")
+            hook_style = str(meta.get("hook_style") or "")
+            visual_hook = str(meta.get("visual_hook") or "")
+            narration = str(meta["narration"])
+            ig_caption = str(meta["ig_caption"])
+            yt_description = str(meta["yt_description"])
+            tags_list = list(meta.get("yt_tags") or [])
+            first_comment = str(meta.get("first_comment") or "")
+            video_url = str(meta.get("primary_url") or "")
+            staged_video_urls = [str(u) for u in (meta.get("video_urls") or []) if str(u).strip()]
+            if not staged_video_urls and video_url:
+                staged_video_urls = [video_url]
+            metadata = {"source": str(meta.get("source") or "")}
+            clip_reports = list(meta.get("clip_reports") or [])
+            clip_count = int(meta.get("clip_count") or len(clip_reports) or 1)
+            top_vision_score = int(meta.get("top_vision_score") or max((int(r.get("vision_score") or 0) for r in clip_reports), default=0))
+            rendered_info = dict(meta.get("rendered_info") or {})
+            qa_summary = str(meta.get("qa_summary") or f"staged ({staged_reason})")
+            print(f"📦 Reusing pre-rendered Reel bundle: {staged_reason}")
+            print(f"🏷️ Staged Title: {title} | Hook Banner: {hook_banner} | Style: {hook_style}")
+        else:
+            print(f"⚠️ Staged Reel bundle rejected ({staged_reason}); falling back to fresh live render.")
+
+    if not used_staged:
+        recent_topics = {
+            str(r.get("topic") or "").strip().lower()
+            for r in (state.get("recent_reels") or [])[-14:]
+            if isinstance(r, dict) and r.get("topic")
+        }
+        bundle = fetch_and_download_reel_clips(
+            target_clips=REEL_TARGET_CLIPS,
+            exclude_topics=recent_topics,
+            topic_override=topic_override,
+            record_history=True,
+        )
+        random_query = bundle["topic"]
+        video_paths = bundle["video_paths"]
+        clip_count = len(video_paths)
+        video_url = bundle["primary_url"]
+        metadata = bundle["primary_metadata"]
+        clip_reports = bundle["clip_reports"]
+        visual_hook = bundle.get("visual_hook") or ""
+        top_vision_score = max((int(r.get("vision_score") or 0) for r in clip_reports), default=0)
+        print(
+            f"Topic: {random_query} | Verified Clips: {clip_count} | "
+            f"Top Vision QA: {top_vision_score}/10 | Primary: {video_url}"
+        )
+
+        credit_line = format_license_credit(metadata)
+        fact_context = fetch_wildlife_fact(random_query)
+        pkg = generate_viral_reel_package(
+            random_query,
+            video_url,
+            metadata,
+            fact_context=fact_context,
+            visual_hook=visual_hook,
+            credit_line=credit_line,
+        )
+        narration = pkg["narration"]
+        title = pkg["title"]
+        hook_banner = pkg["hook_banner"]
+        ig_caption = pkg["ig_caption"]
+        yt_description = pkg["yt_description"]
+        tags_list = pkg["yt_tags"]
+        first_comment = pkg["first_comment"]
+        hook_style = pkg.get("hook_style", "")
+        print(f"🏷️ Generated Title: {title} | Hook Banner: {hook_banner} | Style: {hook_style}")
+        print(f"💬 First Comment Trigger: {first_comment}")
+
+        voiceover_path, subtitle_path = synthesize_text(
+            re.sub(r"[*_#~]", "", narration).strip(),
+            "voiceover.mp3",
+            subtitle_path=os.path.join(BASE_DIR, "captions.ass"),
+            hook_banner=hook_banner,
+        )
+        final_video_path = combine_video_with_music_and_voiceover(
+            video_paths, voiceover_path, subtitle_path=subtitle_path,
+        )
+        if not final_video_path or not os.path.exists(final_video_path):
+            raise FileNotFoundError("❌ Final narrated Reel video was not generated.")
+
+        ok_final, reason_final, rendered_info = verify_rendered_reel_quality(final_video_path, min_duration_s=10.0)
+        if not ok_final:
+            raise RuntimeError(f"❌ Post-render Reel QA gate rejected upload: {reason_final}")
+        qa_summary = (
+            f"{clip_count} clip(s), vision={top_vision_score}/10, "
+            f"{rendered_info['width']}x{rendered_info['height']}@{rendered_info['fps']}fps, "
+            f"{rendered_info['duration']:.1f}s, {rendered_info['bit_rate_kbps']}kbps, {rendered_info['size_mb']}MB"
+        )
+        print(f"✅ Post-render Reel QA PASS: {qa_summary}")
 
     result = {
         "topic": random_query,
@@ -4142,7 +4374,8 @@ def run_reel_pipeline(
         "hook_style": hook_style,
         "qa_summary": qa_summary,
         "vision_score": top_vision_score,
-        "clip_count": len(video_paths),
+        "clip_count": clip_count,
+        "from_staged": used_staged,
         "instagram_ok": False,
         "instagram_skipped_daily_cap": not upload_instagram,
         "instagram_url": "",
@@ -4153,11 +4386,41 @@ def run_reel_pipeline(
         "instagram_error": "",
     }
 
+    # Precision release gate: when inside the final 20m before target_ist (e.g. 6:30 PM IST),
+    # upload & process the Instagram resumable container first, hold until target - 5s, and
+    # publish Instagram + YouTube Shorts together right at 6:30:00 PM IST.
+    prepared_ig_container = ""
+    if target_ist and (upload_instagram or upload_youtube):
+        win_status, target_dt_ist, delta_s = _sched.evaluate_publish_window(target_ist)
+        if win_status == "wait" and 0 < delta_s <= 1200:
+            if upload_instagram:
+                try:
+                    print(f"⏳ [RELEASE GATE] Pre-uploading Instagram container ({delta_s:.0f}s before {target_ist} IST)...")
+                    ensure_long_lived_ig_token()
+                    cid, upload_url = init_reel_upload(ig_caption)
+                    upload_reel_video(upload_url, final_video_path)
+                    wait_for_media_container(cid)
+                    prepared_ig_container = cid
+                    print(f"✅ [RELEASE GATE] Instagram container {cid} ready; holding for {target_ist} IST.")
+                except Exception as prep_err:
+                    print(f"⚠️ [RELEASE GATE] Early IG container prep failed ({_redact_secrets(prep_err)[:140]}); will retry at release time.")
+                    prepared_ig_container = ""
+            release_utc = target_dt_ist.astimezone(timezone.utc) - timedelta(seconds=5)
+            _sched.sleep_until(release_utc, max_sleep_s=1200, heartbeat_s=60, label="RELEASE GATE")
+        elif win_status == "wait" and delta_s > 1200:
+            print(f"ℹ️ Target {target_ist} IST is {delta_s / 60:.1f}m away (>20m release gate); publishing without blocking.")
+
     # 1. Publish to Instagram Reels (if within today's 1-video/day cap)
     ig_media_id = ""
     if upload_instagram:
         try:
-            ig_media_id, permalink = post_reel(final_video_path, ig_caption)
+            if prepared_ig_container:
+                pub_res = publish_media_container(prepared_ig_container)
+                ig_media_id = pub_res["id"]
+                permalink = get_media_permalink(ig_media_id)
+                print(f"✅ Reel published from prepared container (media ID: {ig_media_id})")
+            else:
+                ig_media_id, permalink = post_reel(final_video_path, ig_caption)
             result["instagram_ok"] = True
             result["instagram_url"] = permalink or "https://www.instagram.com/geoserene/"
             print(f"✅ Instagram Reel uploaded: {result['instagram_url']}")
@@ -4195,6 +4458,11 @@ def run_reel_pipeline(
     else:
         print("ℹ️ YouTube already has 1 video published today; keeping YouTube strictly at 1 post/day.")
 
+    if used_staged and (result["instagram_ok"] or result["youtube_short_ok"]):
+        for u in staged_video_urls:
+            save_video_to_history(u, history_file="history.txt")
+
+    published_utc = datetime.now(timezone.utc).isoformat()
     # Export QA contact frames + full scorecard JSON artifact for easy visual inspection
     save_reel_qa_bundle(final_video_path, {
         "topic": random_query,
@@ -4208,9 +4476,10 @@ def run_reel_pipeline(
         "yt_description": yt_description,
         "clips": clip_reports,
         "rendered": rendered_info,
+        "from_staged": used_staged,
         "instagram_url": result["instagram_url"],
         "youtube_short_url": result["youtube_short_url"],
-        "published_utc": datetime.now(timezone.utc).isoformat(),
+        "published_utc": published_utc,
     })
 
     # 3. Optional Twitter/X cross-post
@@ -4222,21 +4491,29 @@ def run_reel_pipeline(
 
     state.setdefault("recent_reels", []).append({
         "date": _today_utc(),
-        "ts": datetime.now(timezone.utc).isoformat(),
+        "ist_date": _sched.ist_today_str(),
+        "ts": published_utc,
+        "published_utc": published_utc,
+        "from_staged": used_staged,
         "topic": random_query,
         "title": yt_title,
         "hook_style": hook_style,
         "source": metadata.get("source", ""),
-        "clips": len(video_paths),
+        "clips": clip_count,
         "vision_score": top_vision_score,
         "instagram_url": result["instagram_url"],
         "youtube_short_url": result["youtube_short_url"],
     })
     save_publish_state(state)
+
+    if prerender_tag and (not upload_instagram or result["instagram_ok"]) and (not upload_youtube or result["youtube_short_ok"]):
+        deleted = _sched.delete_prerender_release(prerender_tag)
+        print(f"🧹 Cleaned up consumed pre-release `{prerender_tag}`: {deleted}")
+
     return result
 
 
-def run_long_youtube_pipeline(state: dict, force: bool = False) -> dict:
+def run_long_youtube_pipeline(state: dict, force: bool = False, target_ist: str = "") -> dict:
     """
     Discovers a free-license, horizontal (16:9), >8-minute HD video that passes
     visual & Gemini Vision quality checks, trims >15m sources to 12m30s (within YouTube's
@@ -4291,16 +4568,21 @@ def run_long_youtube_pipeline(state: dict, force: bool = False) -> dict:
         chapter_voice_paths=chapter_vo_paths,
     )
     final_probe = probe_video_file(final_long_path)
-    yt_id = upload_video_to_youtube(
-        final_long_path,
-        title=long_meta["title"],
-        description=long_meta["description"],
-        tags=long_meta["tags"],
-    )
+    from scripts import schedule_prerender as _sched
+    scheduled_utc = _sched.next_youtube_publish_at(target_ist) if target_ist else None
+    upload_kwargs = {
+        "title": long_meta["title"],
+        "description": long_meta["description"],
+        "tags": long_meta["tags"],
+    }
+    if scheduled_utc:
+        upload_kwargs["publish_at"] = scheduled_utc
+    yt_id = upload_video_to_youtube(final_long_path, **upload_kwargs)
     yt_url = f"https://www.youtube.com/watch?v={yt_id}"
     save_video_to_history(video_url, history_file="long_video_history.txt")
-    state.setdefault("long_videos", []).append({
+    long_rec = {
         "date": _today_utc(),
+        "ist_date": _sched.ist_today_str(),
         "ts": datetime.now(timezone.utc).isoformat(),
         "topic": topic,
         "title": long_meta["title"],
@@ -4309,9 +4591,15 @@ def run_long_youtube_pipeline(state: dict, force: bool = False) -> dict:
         "source": metadata.get("source", ""),
         "license": metadata.get("license", ""),
         "youtube_url": yt_url,
-    })
+    }
+    if scheduled_utc:
+        long_rec["scheduled_publish_at"] = scheduled_utc
+    state.setdefault("long_videos", []).append(long_rec)
     save_publish_state(state)
-    print(f"✅ Long-Form Horizontal YouTube Video (>8 min, <15 min) uploaded: {yt_url}")
+    if scheduled_utc:
+        print(f"✅ Long-Form Horizontal YouTube Video scheduled for {target_ist} IST ({scheduled_utc}): {yt_url}")
+    else:
+        print(f"✅ Long-Form Horizontal YouTube Video (>8 min, <15 min) uploaded: {yt_url}")
 
     # Clean up large temporary long video files promptly
     for p in (raw_long_path, final_long_path, *chapter_vo_paths):
@@ -4321,7 +4609,12 @@ def run_long_youtube_pipeline(state: dict, force: bool = False) -> dict:
             except OSError:
                 pass
 
-    res.update({"uploaded": True, "url": yt_url, "title": long_meta["title"]})
+    res.update({
+        "uploaded": True,
+        "url": yt_url,
+        "title": long_meta["title"],
+        "scheduled_publish_at": scheduled_utc or "",
+    })
     return res
 
 
@@ -4408,6 +4701,17 @@ def main(argv: list = None) -> int:
     parser.add_argument("--force", action="store_true", help="Bypass the 1-video-per-day per-channel guard (manual test runs only)")
     parser.add_argument("--force-long", action="store_true", help="Force a >8m horizontal YouTube upload on this run")
     parser.add_argument("--topic", default="", help="Optional specific wildlife/nature topic override (e.g. 'orca', 'snow leopard')")
+    parser.add_argument("--prerender-only", action="store_true",
+                        help="Off-peak mode: render, QA-verify, and save reel.mp4 + reel.json without uploading or mutating state/history")
+    parser.add_argument("--out-dir", default="output/prerender", help="Output directory for --prerender-only")
+    parser.add_argument("--target-date", default="", help="Optional YYYY-MM-DD IST date label for --prerender-only")
+    parser.add_argument("--from-staged", default="", help="Path to pre-rendered reel.mp4 (+ sibling reel.json) to publish without re-rendering")
+    parser.add_argument("--prerender-tag", default="", help="GitHub pre-release tag (prerender-YYYY-MM-DD) to delete once published")
+    parser.add_argument("--target-ist", default="", help="Optional HH:MM IST target publish time (e.g. 18:30)")
+    parser.add_argument("--enforce-window", action="store_true",
+                        help="Skip cleanly (exit 0) if outside [target - early_window_min, target + late_window_min] IST")
+    parser.add_argument("--early-window-min", type=int, default=255)
+    parser.add_argument("--late-window-min", type=int, default=60)
     args = parser.parse_args(argv)
 
     if args.mode == "check-tokens":
@@ -4416,6 +4720,27 @@ def main(argv: list = None) -> int:
         return run_dry_run_verification()
 
     state = load_publish_state()
+    topic_override = (args.topic or "").strip()
+    target_ist = (args.target_ist or "").strip()
+
+    if args.prerender_only:
+        bundle_info = prerender_reel_bundle(
+            state,
+            out_dir=args.out_dir,
+            topic_override=topic_override,
+            target_ist_date=(args.target_date or "").strip(),
+        )
+        _write_step_summary([
+            "## GeoSerene Off-Peak Pre-Render Summary",
+            "",
+            f"- **Target IST Date:** `{bundle_info.get('target_ist_date', '')}`",
+            f"- **Topic:** `{bundle_info['topic']}` ({bundle_info.get('hook_style', '')})",
+            f"- **Title / Hook Badge:** *{bundle_info['title']}* — `{bundle_info['hook_banner']}`",
+            f"- **QA Gate:** ✅ {bundle_info['qa_summary']}",
+            "- **Status:** Staged only (`history.txt` & `publish_state.json` untouched; will publish at 6:30 PM IST).",
+        ])
+        return 0
+
     summary_lines = ["## GeoSerene Publish Summary", ""]
 
     if args.mode == "long":
@@ -4425,10 +4750,25 @@ def main(argv: list = None) -> int:
             summary_lines.append(f"- **YouTube Long-Form (>8m Horizontal):** ℹ️ {msg}")
             _write_step_summary(summary_lines)
             return 0
-        long_res = run_long_youtube_pipeline(state, force=True)
+        long_res = run_long_youtube_pipeline(state, force=True, target_ist=target_ist)
         summary_lines.append(f"- **YouTube Long-Form (>8m Horizontal):** {long_res['url'] or long_res['reason']}")
         _write_step_summary(summary_lines)
         return 0 if long_res["uploaded"] else 1
+
+    if args.enforce_window and target_ist:
+        from scripts import schedule_prerender as _sched
+        win_status, target_dt_ist, delta_s = _sched.evaluate_publish_window(
+            target_ist, args.early_window_min, args.late_window_min,
+        )
+        if win_status in ("too_early", "too_late"):
+            msg = (
+                f"Outside strict {target_ist} IST window (`{win_status}`, delta={delta_s / 60:+.1f}m, "
+                f"allowed=[-{args.early_window_min}m, +{args.late_window_min}m]); skipping so nothing posts off-hours."
+            )
+            print(f"⏭️ [WINDOW GUARD] {msg}")
+            summary_lines.append(f"- **IST Window Guard:** ⏭️ {msg}")
+            _write_step_summary(summary_lines)
+            return 0
 
     ig_allowed = args.force or (instagram_posts_today(state) < MAX_DAILY_POSTS_PER_CHANNEL)
     yt_allowed = args.force or (youtube_posts_today(state) < MAX_DAILY_POSTS_PER_CHANNEL)
@@ -4455,7 +4795,9 @@ def main(argv: list = None) -> int:
     )
     if should_try_long_today:
         try:
-            long_res = run_long_youtube_pipeline(state, force=args.force_long or args.force)
+            long_res = run_long_youtube_pipeline(
+                state, force=args.force_long or args.force, target_ist=target_ist,
+            )
             if long_res["uploaded"]:
                 summary_lines.append(
                     f"- **YouTube Long-Form (>8m Horizontal):** ✅ [{long_res['title']}]({long_res['url']})"
@@ -4474,12 +4816,19 @@ def main(argv: list = None) -> int:
         return 0
 
     # Publish today's vertical Reel (both channels on normal days; IG-only if YT already got today's >8m feature)
-    topic_override = (args.topic or "").strip()
-    if ig_allowed and yt_allowed and not topic_override:
+    staged_mp4 = (args.from_staged or "").strip()
+    prerender_tag = (args.prerender_tag or "").strip()
+    if ig_allowed and yt_allowed and not topic_override and not staged_mp4 and not prerender_tag and not target_ist:
         reel_res = run_reel_pipeline(state)
     else:
         reel_res = run_reel_pipeline(
-            state, upload_instagram=ig_allowed, upload_youtube=yt_allowed, topic_override=topic_override,
+            state,
+            upload_instagram=ig_allowed,
+            upload_youtube=yt_allowed,
+            topic_override=topic_override,
+            staged_mp4=staged_mp4,
+            prerender_tag=prerender_tag,
+            target_ist=target_ist,
         )
 
     if reel_res.get("qa_summary"):
