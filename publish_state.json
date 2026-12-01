@@ -35,6 +35,18 @@
       "source": "pixabay",
       "instagram_url": "",
       "youtube_short_url": "https://youtu.be/DZ6Syc4zMjw"
+    },
+    {
+      "date": "2026-12-01",
+      "ts": "2026-12-01T18:33:41.391999+00:00",
+      "topic": "bengal tiger",
+      "title": "Why The Bengal Tiger Is Terrifying",
+      "hook_style": "hidden_superpower",
+      "source": "pexels",
+      "clips": 3,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DgaoeL4tlkr/",
+      "youtube_short_url": "https://youtu.be/CS0KHFUgS9A"
     }
   ],
   "long_videos": []
