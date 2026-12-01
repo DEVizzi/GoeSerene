@@ -564,6 +564,22 @@ class TestGeoSereneUpgrades(unittest.TestCase):
             out = natGeo_bot.fetch_loc_public_domain_videos("grizzly bear", max_results=2)
         self.assertEqual(out, [])
 
+    def test_verify_rendered_reel_quality_checks_audio_and_frames(self):
+        probe_ok = {
+            "width": 1080, "height": 1920, "duration": 18.0, "fps": 30.0,
+            "bit_rate": 5_000_000, "has_audio": True,
+        }
+        frame = bytes(120 if i % 2 == 0 else 60 for i in range(160 * 90))
+        with patch("natGeo_bot.probe_video_file", return_value=probe_ok), \
+             patch("natGeo_bot._has_audible_audio", return_value=True) as mock_aud, \
+             patch("natGeo_bot._sample_frame_stats", return_value=(frame, 90.0, 30.0)):
+            ok, reason, rep = natGeo_bot.verify_rendered_reel_quality(
+                os.path.join(tempfile.gettempdir(), "final.mp4"), min_duration_s=10.0,
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(rep["width"], 1080)
+        mock_aud.assert_called_once_with(os.path.join(tempfile.gettempdir(), "final.mp4"), probe_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

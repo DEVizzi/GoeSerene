@@ -1070,7 +1070,7 @@ def verify_rendered_reel_quality(final_video_path: str, min_duration_s: float = 
         return False, f"rendered fps {fps:.1f} < 28.0", summary
     if br and br < 2_000_000:
         return False, f"rendered bitrate {br // 1000} kbps < 2000 kbps", summary
-    if not _has_audible_audio(final_video_path):
+    if not _has_audible_audio(final_video_path, info):
         return False, "rendered Reel audio is silent or missing", summary
 
     for frac in (0.12, 0.50, 0.88):
