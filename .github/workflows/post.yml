@@ -29,6 +29,11 @@ on:
         required: false
         default: false
         type: boolean
+      topic:
+        description: "Optional wildlife/nature topic override (blank = auto high-virality rotation)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -40,7 +45,7 @@ concurrency:
 jobs:
   poetrybot:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
 
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -62,6 +67,7 @@ jobs:
       YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
       YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
       YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+      PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Checkout Repository
@@ -73,13 +79,23 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: pip
 
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
+
+      - name: Install ffmpeg (IPv4 fast path + retries)
+        timeout-minutes: 8
+        run: |
+          if which ffmpeg && which ffprobe; then ffmpeg -version | head -1; exit 0; fi
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"
+          for i in 1 2 3; do
+            sudo apt-get $APT_OPTS update -q && sudo apt-get $APT_OPTS install -y -q --no-install-recommends ffmpeg fonts-dejavu-core && break
+            echo "apt attempt $i failed; retrying in 5s"; sleep 5
+          done
+          ffmpeg -version | head -1 && ffprobe -version | head -1
 
       - name: Run unit tests
         run: python -m unittest -v test_natgeo_bot.py
@@ -90,6 +106,7 @@ jobs:
           INPUT_MODE: ${{ github.event.inputs.mode || 'auto' }}
           INPUT_FORCE: ${{ github.event.inputs.force || 'false' }}
           INPUT_FORCE_LONG: ${{ github.event.inputs.force_long || 'false' }}
+          INPUT_TOPIC: ${{ github.event.inputs.topic || '' }}
         run: |
           EXTRA_ARGS=()
           if [ "$INPUT_FORCE" = "true" ]; then
@@ -98,7 +115,23 @@ jobs:
           if [ "$INPUT_FORCE_LONG" = "true" ]; then
             EXTRA_ARGS+=(--force-long)
           fi
+          if [ -n "$INPUT_TOPIC" ]; then
+            EXTRA_ARGS+=(--topic "$INPUT_TOPIC")
+          fi
           python natGeo_bot.py --mode "$INPUT_MODE" "${EXTRA_ARGS[@]}"
+
+      - name: Upload Reel QA Preview (frames + scorecard)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reel-qa-preview
+          path: |
+            qa_artifacts/hook_01s.jpg
+            qa_artifacts/mid.jpg
+            qa_artifacts/end.jpg
+            qa_artifacts/reel_qa_report.json
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Commit updated history & publish state (always, even on partial platform failure)
         if: always()

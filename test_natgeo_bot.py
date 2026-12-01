@@ -436,6 +436,134 @@ class TestGeoSereneUpgrades(unittest.TestCase):
             self.assertEqual(rc, 0)
             mock_reel.assert_not_called()
 
+    def test_reel_qa_blocks_ogv_scientific_supplements_and_low_res_crops(self):
+        bad_url = (
+            "https://upload.wikimedia.org/wikipedia/commons/9/9b/"
+            "Great-hammerhead-sharks-swim-on-their-side-to-reduce-transport-costs-ncomms12289-s2.ogv"
+        )
+        ok, reason, _ = natGeo_bot.verify_reel_video_quality(
+            os.path.join(tempfile.gettempdir(), "x.ogv"),
+            topic="hammerhead shark",
+            video_url=bad_url,
+            use_vision=False,
+        )
+        self.assertFalse(ok)
+        self.assertIn("blocked", reason)
+
+        # Reject 720p landscape clip (crops down to blurry 405x720 on 9:16 Reels)
+        with patch("natGeo_bot.probe_video_file", return_value={
+            "width": 1280, "height": 720, "duration": 15.0, "fps": 30.0, "bit_rate": 3_000_000,
+        }):
+            ok_ls, reason_ls, _ = natGeo_bot.verify_reel_video_quality(
+                os.path.join(tempfile.gettempdir(), "ls.mp4"), use_vision=False,
+            )
+            self.assertFalse(ok_ls)
+            self.assertIn("1080p", reason_ls)
+
+        # Reject low-bitrate compressed clip
+        with patch("natGeo_bot.probe_video_file", return_value={
+            "width": 1080, "height": 1920, "duration": 15.0, "fps": 30.0, "bit_rate": 450_000,
+        }):
+            ok_br, reason_br, _ = natGeo_bot.verify_reel_video_quality(
+                os.path.join(tempfile.gettempdir(), "br.mp4"), use_vision=False,
+            )
+            self.assertFalse(ok_br)
+            self.assertIn("bitrate", reason_br)
+
+    def test_reel_qa_detects_blurry_frames_black_bars_and_accepts_sharp_hd(self):
+        w, h = 160, 90
+        # Smooth blurred ramp: high std_luma, tiny neighbor gradient
+        blurry = bytes(int(30 + (x / w) * 180) for _ in range(h) for x in range(w))
+        sharp_val, bars = natGeo_bot._compute_frame_sharpness_and_bars(blurry, w, h)
+        self.assertLess(sharp_val, natGeo_bot.REEL_MIN_SHARPNESS)
+        self.assertFalse(bars)
+
+        # Letterboxed frame: top & bottom 10% solid black, bright textured middle
+        lb_rows = []
+        for y in range(h):
+            for x in range(w):
+                if y < 10 or y >= h - 10:
+                    lb_rows.append(0)
+                else:
+                    lb_rows.append(180 if (x + y) % 2 == 0 else 80)
+        _, has_lb = natGeo_bot._compute_frame_sharpness_and_bars(bytes(lb_rows), w, h)
+        self.assertTrue(has_lb)
+
+        # Sharp textured moving frames pass full technical QA
+        fa = bytes(40 + ((x * 29 + y * 17) % 180) for y in range(h) for x in range(w))
+        fb = bytes(40 + ((x * 37 + y * 23 + 60) % 180) for y in range(h) for x in range(w))
+        fc = bytes(40 + ((x * 43 + y * 31 + 120) % 180) for y in range(h) for x in range(w))
+        with patch("natGeo_bot.probe_video_file", return_value={
+            "width": 1080, "height": 1920, "duration": 14.0, "fps": 30.0, "bit_rate": 4_500_000,
+        }), patch("natGeo_bot._sample_frame_stats", side_effect=[
+            (fa, 128.0, 52.0), (fb, 130.0, 51.0), (fc, 126.0, 53.0),
+        ]):
+            ok, reason, rep = natGeo_bot.verify_reel_video_quality(
+                os.path.join(tempfile.gettempdir(), "good.mp4"), topic="orca", use_vision=False,
+            )
+            self.assertTrue(ok, reason)
+            self.assertGreaterEqual(rep["avg_sharpness"], natGeo_bot.REEL_MIN_SHARPNESS)
+            self.assertGreaterEqual(rep["motion"], natGeo_bot.REEL_MIN_MOTION)
+
+    def test_check_platform_tokens_fails_closed_when_ig_token_invalid(self):
+        fake_dbg = MagicMock()
+        fake_dbg.json.return_value = {"data": {"is_valid": False, "error": {"message": "Session invalidated"}}}
+        fake_yt = MagicMock()
+        fake_yt.channels.return_value.list.return_value.execute.return_value = {
+            "items": [{"snippet": {"title": "Geo Serene"}}]
+        }
+        with patch.object(natGeo_bot, "IG_ACCESS_TOKEN", "EAA_expired_token"), \
+             patch.object(natGeo_bot, "IG_USER_ID", "17841400000000000"), \
+             patch("natGeo_bot.requests.get", return_value=fake_dbg), \
+             patch("natGeo_bot.authenticate_youtube", return_value=fake_yt):
+            rc = natGeo_bot.check_platform_tokens()
+        self.assertEqual(rc, 1)
+
+    def test_generate_viral_reel_package_produces_platform_native_copy(self):
+        payload = json.dumps({
+            "narration": (
+                "An orca's brain weighs up to fifteen pounds, nearly four times heavier than a human brain. "
+                "Each pod even speaks its own ocean dialect passed down for generations. "
+                "When hunting great white sharks, orcas flip them upside down to trigger instant paralysis. "
+                "No other marine predator on Earth comes close. "
+                "Would you ever kayak beside a wild pod?"
+            ),
+            "hook_banner": "4X BIGGER THAN YOUR BRAIN",
+            "title": "Why Even Great Whites Fear The Orca",
+            "ig_hook": "Great white sharks flee for months when this hunter arrives 🦈",
+            "share_prompt": "Send this to the friend who says sharks rule the ocean 😂",
+            "first_comment": "Honest answer: would you kayak next to a wild orca? YES or NO 👇",
+            "niche_tags": ["oceanlife", "killerwhale"],
+            "yt_tags": ["orca vs great white", "killer whale facts", "ocean predators"],
+        })
+        with patch.object(natGeo_bot.llm, "invoke", return_value=natGeo_bot._GeminiResponse(payload)):
+            pkg = natGeo_bot.generate_viral_reel_package(
+                "orca", "https://example.com/orca.mp4", {"source": "pexels"},
+                visual_hook="A pod of orcas slicing through icy blue water",
+                credit_line="Footage: Pexels Free License",
+            )
+        self.assertEqual(pkg["hook_banner"], "4X BIGGER THAN YOUR BRAIN")
+        self.assertNotIn("#shorts", pkg["title"].lower())
+        ig_tags = [w for w in pkg["ig_caption"].split() if w.startswith("#")]
+        self.assertEqual(len(ig_tags), 5, ig_tags)
+        self.assertIn("Send this to", pkg["ig_caption"])
+        self.assertNotIn("#reels", pkg["yt_description"].lower())
+        self.assertIn("Footage: Pexels Free License", pkg["yt_description"])
+        self.assertIn("YES or NO", pkg["first_comment"])
+
+    def test_loc_fetcher_handles_non_list_resource_entries_safely(self):
+        loc_resp = MagicMock(status_code=200)
+        loc_resp.json.return_value = {
+            "results": [{
+                "title": "Yellowstone Grizzly Bear Wildlife",
+                "access_restricted": False,
+                "resources": [{"files": 42}, "bad_entry"],
+            }]
+        }
+        with patch("natGeo_bot.requests.get", return_value=loc_resp):
+            out = natGeo_bot.fetch_loc_public_domain_videos("grizzly bear", max_results=2)
+        self.assertEqual(out, [])
+
 
 if __name__ == "__main__":
     unittest.main()

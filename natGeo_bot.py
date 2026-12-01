@@ -111,10 +111,39 @@ LONG_VIDEO_WEEKDAYS = {
     for x in (os.getenv("LONG_VIDEO_WEEKDAYS", "6") or "6").split(",")
     if x.strip().isdigit()
 }
-VOICE_LEAD_IN_S = 0.20   # 200ms clean start breath so first word is never clipped on scroll-in
-VOICE_TAIL_PAD_S = 1.40  # 1.40s post-speech cushion so the final spoken word is NEVER cut off
+VOICE_LEAD_IN_S = 0.18   # 180ms clean start breath so first word hits immediately on scroll-in
+VOICE_TAIL_PAD_S = 0.65  # 650ms post-speech cushion: zero word cutoff while enabling seamless auto-looping
 ENABLE_LONG_YOUTUBE = os.getenv("ENABLE_LONG_YOUTUBE", "true").strip().lower() not in ("0", "false", "no")
 REQUIRE_BOTH_PLATFORMS = os.getenv("REQUIRE_BOTH_PLATFORMS", "true").strip().lower() not in ("0", "false", "no")
+
+# Reel-worthiness QA gate thresholds (fail-closed before rendering & uploading)
+REEL_MIN_DURATION_S = 4.0            # minimum source clip duration for multi-clip B-roll
+REEL_PRIMARY_MIN_DURATION_S = 6.0    # minimum duration when relying on a single clip
+REEL_MAX_DURATION_S = 120.0          # avoid bloated downloads during Reel discovery
+REEL_MIN_FPS = 23.0                  # reject choppy <23 fps lab/security footage
+REEL_MIN_BITRATE = 900_000           # 900 kbps floor (kills blurry low-res .ogv / compressed clips)
+REEL_MIN_PORTRAIT_W = 720
+REEL_MIN_PORTRAIT_H = 1080
+REEL_MIN_LANDSCAPE_H = 1080          # ensures >=607px width survives center-crop to 9:16
+REEL_MAX_ASPECT = 2.25               # reject ultra-wide cinema bars that lose >70% on 9:16 crop
+REEL_MIN_SHARPNESS = 5.5             # mean 2D edge gradient floor on 160x90 grayscale frame
+REEL_MIN_MOTION = 1.8                # mean pixel diff floor across 20%/50%/80% (rejects stills)
+REEL_MIN_VISION_SCORE = int(os.getenv("REEL_MIN_VISION_SCORE", "7") or "7")  # 1..10 Gemini Vision gate
+REEL_TARGET_CLIPS = 3                # multi-clip viral pacing (dynamic cut every 2.8-3.8s)
+GEMINI_REQUEST_TIMEOUT = 25          # per-model timeout so fallback chain advances rapidly
+_LAST_IG_TOKEN_VALID = None          # tracked by ensure_long_lived_ig_token() for check_platform_tokens()
+
+_BAD_REEL_SOURCE_RE = re.compile(
+    r"(?:\.ogv(?:$|\?)|ncomms\d|pone\.\d|srep\d|plosone|journal\.|supplement(?:ary|al)?|"
+    r"\bfig(?:ure)?[\s_\-]?\d|\btable[\s_\-]?\d|microscop|laboratory|lecture|webinar|"
+    r"presentation|slides?\b|interview|podcast|newscast|broadcast|security[\s_\-]?cam|"
+    r"cctv|trail[\s_\-]?cam|dashcam|timecode|watermark|shutterstock|gettyimages|istock|"
+    r"stock[\s_\-]?preview|screen[\s_\-]?record)",
+    re.IGNORECASE,
+)
+
+_SAFE_IG_ID_RE = re.compile(r"^[0-9]{5,30}$")
+_SAFE_YT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{6,24}$")
 
 # Wikimedia-compliant User-Agent with project URL (prevents HTTP 429 blocks on upload.wikimedia.org)
 BOT_USER_AGENT = "GeoSereneBot/2.0 (https://github.com/DEVizzi/GoeSerene; wildlife-educational-media) python-requests/2.x"
@@ -203,22 +232,20 @@ class ChatGoogleGenerativeAI:
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
 
-    def invoke(self, messages: list) -> _GeminiResponse:
+    def invoke(self, messages: list, response_mime_type: str = None) -> _GeminiResponse:
         api_key = os.getenv("GOOGLE_API_KEY")
         if not api_key:
             raise ValueError("GOOGLE_API_KEY environment variable is not set.")
         sys_parts = [m.content for m in messages if isinstance(m, SystemMessage)]
         user_parts = [m.content for m in messages if not isinstance(m, SystemMessage)]
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": "\n\n".join(user_parts)}]}],
-            "generationConfig": {
-                "temperature": self.temperature,
-                "maxOutputTokens": self.max_output_tokens,
-            },
+        base_gen_cfg = {
+            "temperature": self.temperature,
+            "maxOutputTokens": self.max_output_tokens,
         }
-        if sys_parts:
-            payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
+        if response_mime_type:
+            base_gen_cfg["responseMimeType"] = response_mime_type
         resp = None
+        last_err = None
         model_chain = list(dict.fromkeys([
             self.model,
             "models/gemini-2.5-flash",
@@ -227,16 +254,46 @@ class ChatGoogleGenerativeAI:
             "models/gemini-3.1-flash-lite",
         ]))
         for candidate_model in model_chain:
+            gen_cfg = dict(base_gen_cfg)
+            short_name = candidate_model.replace("models/", "")
+            # Disable hidden thinking tokens on 2.5/3 flash models so calls finish in ~2s instead of timing out at 60s
+            if short_name.startswith(("gemini-2.5", "gemini-3")):
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": "\n\n".join(user_parts)}]}],
+                "generationConfig": gen_cfg,
+            }
+            if sys_parts:
+                payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
             url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent"
-            resp = requests.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=payload,
-                timeout=HTTP_TIMEOUT,
-            )
+            try:
+                resp = requests.post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=min(HTTP_TIMEOUT, GEMINI_REQUEST_TIMEOUT),
+                )
+                if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
+                    gen_cfg.pop("thinkingConfig", None)
+                    resp = requests.post(
+                        url,
+                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                        json=payload,
+                        timeout=min(HTTP_TIMEOUT, GEMINI_REQUEST_TIMEOUT),
+                    )
+            except Exception as e:
+                last_err = e
+                print(f"⚠️ Gemini {short_name} request error ({type(e).__name__}): {_redact_secrets(e)[:120]}")
+                continue
             if resp.status_code in (404, 429, 500, 502, 503, 504):
                 continue
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except Exception as e:
+                last_err = e
+                if resp.status_code in (400, 401, 403):
+                    raise
+                continue
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
@@ -256,6 +313,8 @@ class ChatGoogleGenerativeAI:
                 return _GeminiResponse(text)
         if resp is not None:
             resp.raise_for_status()
+        if last_err is not None:
+            raise last_err
         raise RuntimeError("No Gemini candidate models returned a complete response.")
 
 
@@ -267,14 +326,27 @@ llm = ChatGoogleGenerativeAI(
 )
 
 
+# High-CTR, visually dramatic subjects with rich 1080p/4K portrait footage on Pexels & Pixabay
+VIRAL_PRIORITY_TOPICS = [
+    "orca", "great white shark", "humpback whale", "octopus", "jellyfish",
+    "sea turtle", "manta ray", "dolphin", "whale shark", "snow leopard",
+    "cheetah", "bengal tiger", "lion", "jaguar", "black panther",
+    "polar bear", "grizzly bear", "wolf", "arctic fox", "red fox",
+    "elephant", "gorilla", "bald eagle", "peregrine falcon", "snowy owl",
+    "hummingbird", "kingfisher", "penguin", "peacock", "macaw",
+    "chameleon", "komodo dragon", "crocodile", "cobra", "tree frog",
+    "praying mantis", "monarch butterfly", "aurora borealis", "volcano lava",
+    "lightning storm", "coral reef", "waterfall", "sea otter", "flamingo",
+]
+
 WILDLIFE_TOPICS = [
     # Iconic Marine & Aquatic Wildlife
     "orca", "great white shark", "humpback whale", "octopus", "jellyfish",
     "sea turtle", "manta ray", "dolphin", "sea otter", "seahorse",
-    "clownfish", "stingray", "hammerhead shark", "blue whale", "seal",
+    "clownfish", "stingray", "hammerhead shark", "blue whale", "seal", "whale shark",
 
     # Iconic Land Predators & Mammals
-    "snow leopard", "cheetah", "bengal tiger", "lion", "jaguar",
+    "snow leopard", "cheetah", "bengal tiger", "lion", "jaguar", "black panther",
     "polar bear", "grizzly bear", "wolf", "arctic fox", "red fox",
     "red panda", "elephant", "giraffe", "gorilla", "orangutan",
     "sloth", "koala", "kangaroo", "bison", "rhino", "hippo", "meerkat",
@@ -282,7 +354,7 @@ WILDLIFE_TOPICS = [
     # Striking Birds, Reptiles, Amphibians & Insects
     "bald eagle", "peregrine falcon", "snowy owl", "barn owl", "hummingbird",
     "kingfisher", "flamingo", "penguin", "peacock", "toucan", "macaw",
-    "chameleon", "komodo dragon", "iguana", "crocodile", "tree frog",
+    "chameleon", "komodo dragon", "iguana", "crocodile", "cobra", "tree frog",
     "praying mantis", "monarch butterfly", "honeybee", "dragonfly",
 
     # Dramatic Natural Phenomena
@@ -647,6 +719,394 @@ def verify_nature_frames_with_gemini(video_path: str, topic: str, metadata: dict
     return True, "vision API unavailable; passed technical quality gates"
 
 
+def _compute_frame_sharpness_and_bars(raw: bytes, w: int = 160, h: int = 90) -> tuple:
+    """
+    Computes `(sharpness, has_black_bars)` on a raw `w x h` grayscale frame buffer:
+    - `sharpness`: mean 2D edge gradient magnitude (|dx| + |dy|) / 2; soft/blurry/upscaled clips score low (< 5.5).
+    - `has_black_bars`: True when both opposing 10% border bands (top+bottom or left+right) are solid black
+      (mean < 8.0 and std < 4.5) while the interior frame is noticeably brighter (mean > 22.0).
+    """
+    if not raw or len(raw) < w * h:
+        return 0.0, False
+    grad_sum = 0
+    count = (h - 1) * (w - 1)
+    for y in range(h - 1):
+        row = y * w
+        nxt = row + w
+        for x in range(w - 1):
+            p = raw[row + x]
+            grad_sum += abs(p - raw[row + x + 1]) + abs(p - raw[nxt + x])
+    sharpness = grad_sum / (2.0 * count) if count > 0 else 0.0
+
+    def _band_stats(vals: list) -> tuple:
+        n = len(vals)
+        if n == 0:
+            return 0.0, 0.0
+        m = sum(vals) / n
+        v = sum((px - m) ** 2 for px in vals) / n
+        return m, math.sqrt(v)
+
+    bh = max(2, h // 10)
+    bw = max(2, w // 10)
+    top_m, top_s = _band_stats(list(raw[: bh * w]))
+    bot_m, bot_s = _band_stats(list(raw[(h - bh) * w: h * w]))
+    left_vals = [raw[y * w + x] for y in range(h) for x in range(bw)]
+    right_vals = [raw[y * w + x] for y in range(h) for x in range(w - bw, w)]
+    left_m, left_s = _band_stats(left_vals)
+    right_m, right_s = _band_stats(right_vals)
+    center_vals = [raw[y * w + x] for y in range(bh, h - bh) for x in range(bw, w - bw)]
+    center_m, _ = _band_stats(center_vals)
+
+    letterboxed = (top_m < 8.0 and top_s < 4.5 and bot_m < 8.0 and bot_s < 4.5 and center_m > 22.0)
+    pillarboxed = (left_m < 8.0 and left_s < 4.5 and right_m < 8.0 and right_s < 4.5 and center_m > 22.0)
+    return round(sharpness, 2), bool(letterboxed or pillarboxed)
+
+
+def is_blocked_reel_source(video_url: str, metadata: dict = None) -> tuple:
+    """Rejects legacy .ogv scientific paper supplements, lectures, watermarks, and CCTV/trailcam URLs."""
+    meta = metadata or {}
+    haystack = " ".join([
+        str(video_url or ""),
+        str(meta.get("title") or ""),
+        str(meta.get("original_url") or ""),
+        str(meta.get("description") or "")[:200],
+    ])
+    m = _BAD_REEL_SOURCE_RE.search(haystack)
+    if m:
+        return True, f"blocked low-grade/non-reel source pattern '{m.group(0)}'"
+    return False, "ok"
+
+
+def verify_reel_video_with_gemini(
+    video_path: str,
+    topic: str,
+    metadata: dict,
+    duration_s: float,
+    min_score: int = REEL_MIN_VISION_SCORE,
+) -> tuple:
+    """
+    Multimodal Gemini Vision 'Reel-Worthiness' curator: inspects 3 frames (20%, 50%, 80%) and scores
+    aesthetic/cinematic quality from 1..10, rejecting blurry, dark, distant, watermarked, caged/zoo,
+    text-overlaid, scientific-diagram, or off-topic clips. Also extracts `visual_hook` describing what
+    is literally happening on screen so the script writer grounds the narration in the real visual.
+
+    Returns `(approved: bool, score: int, reason: str, details: dict)`.
+    """
+    api_key = (os.getenv("GOOGLE_API_KEY") or "").strip()
+    if not api_key:
+        return True, 0, "GOOGLE_API_KEY unset (vision gate skipped)", {}
+
+    safe_video = _resolve_repo_path(video_path)
+    meta = metadata or {}
+    prompt_text = (
+        "You are the ruthless head video editor for a viral 10M-view National Geographic / EarthPix "
+        "Instagram Reels & YouTube Shorts channel (@GeoSerene).\n"
+        f"Expected wildlife/nature subject: '{topic}'\n"
+        f"Source title: '{meta.get('title', '')}'\n\n"
+        "Inspect these 3 sampled frames (20%, 50%, 80%) and decide if this clip is genuinely REEL-WORTHY.\n"
+        "Return strict JSON ONLY with keys:\n"
+        "{\n"
+        '  "approved": true or false,\n'
+        '  "score": integer 1 to 10 (10 = jaw-dropping BBC Planet Earth close-up; <=6 = mediocre/reject),\n'
+        '  "subject_match": true if the actual expected animal/phenomenon is clearly visible,\n'
+        '  "has_watermark_or_text": true if any watermark, logo, timestamp, HUD, subtitle, scale bar, or label appears,\n'
+        '  "is_cinematic_hd": true if sharp, well-lit, rich natural color, and crisp enough for a phone full-screen Reel,\n'
+        '  "has_bars_or_artifacts": true if black bars, severe grain, heavy blur, compression blocks, or zoo cages/glass,\n'
+        '  "visual_hook": "1 short concrete sentence describing what the subject is literally doing on screen",\n'
+        '  "reason": "short verdict (< 18 words)"\n'
+        "}\n\n"
+        "REJECT (approved=false, score<=5) if ANY apply: wrong animal or empty scenery without the animal, "
+        "tiny distant speck, scientific lab/paper clip, underwater murky blur, zoo fence/cage/aquarium glass glare, "
+        "human interview/hands/tourists dominating frame, shaky low-res handheld, cartoon/AI slop/CGI, "
+        "watermarks/timestamps/subtitles, black bars, or dull flat colors."
+    )
+    parts = [{"text": prompt_text}]
+    for frac in (0.20, 0.50, 0.80):
+        ts = max(0.3, min(max(0.3, duration_s - 0.3), duration_s * frac))
+        res = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-ss", f"{ts:.2f}", "-i", safe_video,
+                "-frames:v", "1", "-vf", "scale=640:-2",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            ],
+            capture_output=True, timeout=25, check=False,
+        )
+        jpg = res.stdout or b""
+        if len(jpg) > 1000:
+            parts.append({
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": base64.b64encode(jpg).decode("ascii"),
+                }
+            })
+
+    if len(parts) < 2:
+        return False, 0, "could not extract JPEG frames for vision QA", {}
+
+    model_chain = (
+        "models/gemini-2.5-flash",
+        "models/gemini-flash-latest",
+        "models/gemini-flash-lite-latest",
+        "models/gemini-3.1-flash-lite",
+    )
+    for model_name in model_chain:
+        short = model_name.replace("models/", "")
+        gen_cfg = {"temperature": 0.1, "responseMimeType": "application/json"}
+        if short.startswith(("gemini-2.5", "gemini-3")):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        payload = {"contents": [{"role": "user", "parts": parts}], "generationConfig": gen_cfg}
+        try:
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=28,
+            )
+            if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
+                gen_cfg.pop("thinkingConfig", None)
+                resp = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=28,
+                )
+            if resp.status_code in (404, 429, 500, 502, 503, 504):
+                continue
+            resp.raise_for_status()
+            cand_parts = ((resp.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            txt = "".join(str(p.get("text") or "") for p in cand_parts if not p.get("thought")).strip()
+            txt = re.sub(r"^```(?:json)?|```$", "", txt, flags=re.IGNORECASE | re.MULTILINE).strip()
+            verdict = json.loads(txt)
+            score = max(1, min(10, int(round(float(verdict.get("score") or 0)))))
+            approved_raw = bool(verdict.get("approved"))
+            subject_ok = bool(verdict.get("subject_match", True))
+            has_wm = bool(verdict.get("has_watermark_or_text", False))
+            is_hd = bool(verdict.get("is_cinematic_hd", True))
+            has_artifacts = bool(verdict.get("has_bars_or_artifacts", False))
+            reason = str(verdict.get("reason") or "").strip() or "no reason provided"
+            visual_hook = str(verdict.get("visual_hook") or "").strip()
+
+            reasons = []
+            if not subject_ok:
+                reasons.append("off-topic/subject missing")
+            if has_wm:
+                reasons.append("watermark/text overlay detected")
+            if not is_hd:
+                reasons.append("not cinematic HD")
+            if has_artifacts:
+                reasons.append("bars/artifacts/zoo enclosure")
+            if score < min_score:
+                reasons.append(f"score {score}/10 < {min_score}")
+            if not approved_raw and not reasons:
+                reasons.append("curator rejected")
+
+            passed = approved_raw and not reasons
+            final_reason = reason if passed else f"{'; '.join(reasons)} ({reason})"
+            details = {
+                "score": score,
+                "subject_match": subject_ok,
+                "has_watermark_or_text": has_wm,
+                "is_cinematic_hd": is_hd,
+                "has_bars_or_artifacts": has_artifacts,
+                "visual_hook": visual_hook,
+                "model": short,
+                "reason": reason,
+            }
+            return passed, score, final_reason, details
+        except Exception as e:
+            print(f"⚠️ Reel Vision QA warning ({short}): {_redact_secrets(e)[:140]}")
+    # Fail closed on non-stock fallback sources if vision is unavailable; allow verified HD Pexels/Pixabay technical passes
+    src = str(meta.get("source") or "").lower()
+    if src in ("pexels", "pixabay"):
+        return True, 7, "vision API unavailable; verified HD stock technical pass", {}
+    return False, 0, "vision API unavailable; rejecting unverified non-stock clip", {}
+
+
+def verify_reel_video_quality(
+    video_path: str,
+    topic: str = "",
+    metadata: dict = None,
+    min_duration: float = REEL_MIN_DURATION_S,
+    use_vision: bool = True,
+    video_url: str = "",
+) -> tuple:
+    """
+    2-stage 'Reel-Worthy' QA Gate for short-form vertical Reels & YouTube Shorts:
+    1. Technical & perceptual check: blocks .ogv / paper supplements, enforces duration, fps >= 23,
+       effective post-9:16-crop HD resolution (portrait >=720x1080 or landscape height >=1080 with
+       aspect <=2.25), bitrate >=900 kbps, exposure, contrast, sharpness >=5.5, no baked-in black
+       bars, and real motion >=1.8.
+    2. Gemini Multimodal Vision curator (score >=7/10, subject match, no watermarks/text, cinematic HD).
+
+    Returns `(is_valid: bool, reason: str, qa_report: dict)`.
+    """
+    blocked, block_reason = is_blocked_reel_source(video_url or video_path, metadata=metadata)
+    if blocked:
+        return False, block_reason, {"stage": "source_filter"}
+
+    try:
+        info = probe_video_file(video_path)
+    except Exception as e:
+        return False, f"ffprobe failed: {e}", {"stage": "probe"}
+
+    w = int(info.get("width") or 0)
+    h = int(info.get("height") or 0)
+    dur = float(info.get("duration") or 0.0)
+    fps = float(info.get("fps") or 0.0)
+    br = int(info.get("bit_rate") or 0)
+    file_size = os.path.getsize(video_path) if os.path.exists(video_path) else 0
+    if not br and dur > 0 and file_size > 0:
+        br = int((file_size * 8.0) / dur)
+
+    report = {
+        "width": w,
+        "height": h,
+        "is_portrait": h >= w,
+        "duration": round(dur, 2),
+        "fps": round(fps, 1),
+        "bit_rate_kbps": br // 1000,
+        "size_mb": round(file_size / (1024 * 1024), 2) if file_size else 0.0,
+        "source": (metadata or {}).get("source", ""),
+    }
+
+    if dur < min_duration:
+        return False, f"clip too short ({dur:.1f}s < {min_duration:.1f}s)", report
+    if dur > REEL_MAX_DURATION_S:
+        return False, f"clip too long for Reel source ({dur:.1f}s > {REEL_MAX_DURATION_S:.0f}s)", report
+    if fps < REEL_MIN_FPS:
+        return False, f"frame rate too low ({fps:.1f} fps < {REEL_MIN_FPS:.0f} fps)", report
+    if w <= 0 or h <= 0:
+        return False, f"invalid dimensions ({w}x{h})", report
+
+    if h >= w:
+        if w < REEL_MIN_PORTRAIT_W or h < REEL_MIN_PORTRAIT_H:
+            return False, f"portrait resolution {w}x{h} below {REEL_MIN_PORTRAIT_W}x{REEL_MIN_PORTRAIT_H}", report
+    else:
+        aspect = w / float(h)
+        if aspect > REEL_MAX_ASPECT:
+            return False, f"landscape aspect {aspect:.2f} too wide for 9:16 crop (max {REEL_MAX_ASPECT:.2f})", report
+        if h < REEL_MIN_LANDSCAPE_H:
+            return False, f"landscape height {h}p too low for 9:16 crop (need >= {REEL_MIN_LANDSCAPE_H}p)", report
+
+    if br and br < REEL_MIN_BITRATE:
+        return False, f"bitrate too low ({br // 1000} kbps < {REEL_MIN_BITRATE // 1000} kbps)", report
+
+    samples = []
+    sharp_vals = []
+    luma_vals = []
+    std_vals = []
+    for frac in (0.20, 0.50, 0.80):
+        raw, mean_luma, std_luma = _sample_frame_stats(video_path, dur * frac)
+        if not raw:
+            return False, f"failed to decode frame sample at {int(frac * 100)}%", report
+        if mean_luma < 20.0 or mean_luma > 238.0:
+            return False, f"poor exposure at {int(frac * 100)}% (luma={mean_luma:.1f})", report
+        if std_luma < 16.0:
+            return False, f"flat/low-contrast frame at {int(frac * 100)}% (std={std_luma:.1f})", report
+        sharp, has_bars = _compute_frame_sharpness_and_bars(raw, 160, 90)
+        if has_bars:
+            return False, f"baked-in black letterbox/pillarbox bars at {int(frac * 100)}%", report
+        samples.append(raw)
+        sharp_vals.append(sharp)
+        luma_vals.append(mean_luma)
+        std_vals.append(std_luma)
+
+    avg_sharp = round(sum(sharp_vals) / len(sharp_vals), 2)
+    report["avg_sharpness"] = avg_sharp
+    report["avg_luma"] = round(sum(luma_vals) / len(luma_vals), 1)
+    report["avg_contrast"] = round(sum(std_vals) / len(std_vals), 1)
+    if avg_sharp < REEL_MIN_SHARPNESS:
+        return False, f"blurry/soft footage (sharpness={avg_sharp:.2f} < {REEL_MIN_SHARPNESS:.1f})", report
+
+    diffs = [
+        sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+        for a, b in ((samples[0], samples[1]), (samples[1], samples[2]), (samples[0], samples[2]))
+    ]
+    max_motion = round(max(diffs), 2)
+    report["motion"] = max_motion
+    if max_motion < REEL_MIN_MOTION:
+        return False, f"static/frozen footage (motion={max_motion:.2f} < {REEL_MIN_MOTION:.1f})", report
+
+    if use_vision:
+        ok_v, v_score, v_reason, v_details = verify_reel_video_with_gemini(
+            video_path, topic=topic or "wildlife", metadata=metadata or {}, duration_s=dur,
+        )
+        report["vision_score"] = v_score
+        report["vision_reason"] = v_reason
+        if v_details.get("visual_hook"):
+            report["visual_hook"] = v_details["visual_hook"]
+        report["vision"] = v_details
+        if not ok_v:
+            return False, f"Vision QA rejected: {v_reason}", report
+
+    return True, "ok", report
+
+
+def verify_rendered_reel_quality(final_video_path: str, min_duration_s: float = 10.0) -> tuple:
+    """
+    Post-render fail-closed gate verifying the final encoded MP4 before uploading to Instagram & YouTube:
+    1080x1920 vertical, >=28 fps, >=2 Mbps bitrate, audible soundtrack, non-black start/mid/end frames.
+    """
+    try:
+        info = probe_video_file(final_video_path)
+    except Exception as e:
+        return False, f"final ffprobe failed: {e}", {}
+
+    w = int(info.get("width") or 0)
+    h = int(info.get("height") or 0)
+    dur = float(info.get("duration") or 0.0)
+    fps = float(info.get("fps") or 0.0)
+    br = int(info.get("bit_rate") or 0)
+    size_mb = round(os.path.getsize(final_video_path) / (1024 * 1024), 2) if os.path.exists(final_video_path) else 0.0
+    summary = {"width": w, "height": h, "duration": round(dur, 2), "fps": round(fps, 1),
+               "bit_rate_kbps": br // 1000, "size_mb": size_mb}
+
+    if (w, h) != (1080, 1920):
+        return False, f"rendered resolution {w}x{h} != 1080x1920", summary
+    if dur < min_duration_s:
+        return False, f"rendered duration {dur:.1f}s < {min_duration_s:.1f}s", summary
+    if fps < 28.0:
+        return False, f"rendered fps {fps:.1f} < 28.0", summary
+    if br and br < 2_000_000:
+        return False, f"rendered bitrate {br // 1000} kbps < 2000 kbps", summary
+    if not _has_audible_audio(final_video_path):
+        return False, "rendered Reel audio is silent or missing", summary
+
+    for frac in (0.12, 0.50, 0.88):
+        raw, mean_luma, std_luma = _sample_frame_stats(final_video_path, dur * frac)
+        if not raw or mean_luma < 14.0 or mean_luma > 244.0 or std_luma < 12.0:
+            return False, f"rendered frame at {int(frac * 100)}% failed visual check (luma={mean_luma:.1f}, std={std_luma:.1f})", summary
+
+    return True, "ok", summary
+
+
+def save_reel_qa_bundle(final_video_path: str, qa_report: dict, out_dir: str = "qa_artifacts") -> str:
+    """Exports 3 preview JPEGs (hook, mid, end) + `reel_qa_report.json` for visual review in Actions artifacts."""
+    try:
+        dest = _resolve_repo_path(os.path.join(BASE_DIR, out_dir))
+        os.makedirs(dest, exist_ok=True)
+        safe_video = _resolve_repo_path(final_video_path)
+        dur = float((qa_report.get("rendered") or {}).get("duration") or 18.0)
+        for name, ts in (("hook_01s.jpg", min(1.0, dur * 0.1)), ("mid.jpg", dur * 0.5), ("end.jpg", max(0.5, dur - 1.2))):
+            out_jpg = os.path.join(dest, name)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{ts:.2f}", "-i", safe_video,
+                    "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "3", out_jpg,
+                ],
+                capture_output=True, timeout=20, check=False,
+            )
+        report_path = os.path.join(dest, "reel_qa_report.json")
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump(qa_report, f, indent=2, ensure_ascii=False)
+        return dest
+    except Exception as e:
+        print(f"⚠️ QA preview bundle warning: {_redact_secrets(e)[:120]}")
+        return ""
+
+
 def prepare_long_horizontal_video(
     video_path: str,
     intro_voice_path: str = "",
@@ -816,6 +1276,14 @@ def _format_ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:05.2f}"
 
 
+_VIRAL_GOLD_WORD_RE = re.compile(
+    r"(?:\d|DEADLI|FASTEST|BIGGEST|STRONGEST|LARGEST|SMALLEST|RAREST|ONLY|NEVER|KILL|VENOM|"
+    r"TOXIC|BRAIN|HEART|EYES|BLIND|BOIL|SHOCK|SECRET|ZERO|MILLION|BILLION|THOUSAND|SECONDS?|"
+    r"POUNDS?|MILES?|METERS?|FEET|DEGREES?|SURVIV|HUNT|STRIKE|PREDATOR|IMPOSSIBLE|SILENT|INVISIBLE)",
+    re.IGNORECASE,
+)
+
+
 def generate_ass_subtitles(
     word_events: list,
     ass_path: str,
@@ -823,11 +1291,11 @@ def generate_ass_subtitles(
     hook_banner: str = "",
 ) -> str:
     """
-    Generates a bold, high-contrast .ass subtitle file from edge-tts WordBoundary events.
-    - Uses WrapStyle: 0 (smart wrapping), Fontsize: 50, and 120px side margins so text
-      NEVER overflows the 1080x1920 vertical frame.
-    - Splits chunks at natural speech pauses (>0.18s gap) so sentences never bleed together.
-    - Optionally displays a 2.6s top hook banner to stop scrollers in the first 2 seconds.
+    Generates a viral, high-contrast .ass subtitle file from edge-tts WordBoundary events:
+    - Clean kinetic style (BorderStyle=1, thick black outline + drop shadow — no clunky opaque box).
+    - WrapStyle: 0 (smart wrapping), Fontsize: 62, safe side margins (clear of right-hand like/share UI).
+    - Micro pop-in animation on every 2-word beat + automatic NatGeo Gold highlight on numbers & power words.
+    - Bold 2.8s top scroll-stopper hook badge (`Style: Hook`) + subtle translucent `@geoserene` watermark.
     """
     if not word_events:
         return ""
@@ -844,10 +1312,12 @@ def generate_ass_subtitles(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Default,Arial,50,&H00FFFFFF,&H0000FFFF,&H00000000,&HA0000000,"
-        "-1,0,0,0,100,100,1,0,3,8,0,2,120,120,420,1\n"
-        "Style: Hook,Arial,44,&H0000D7FF,&H00FFFFFF,&H00000000,&HB0000000,"
-        "-1,0,0,0,100,100,1,0,3,6,0,8,120,120,230,1\n"
+        "Style: Default,DejaVu Sans,62,&H00FFFFFF,&H0000D7FF,&H00000000,&H96000000,"
+        "-1,0,0,0,100,100,1,0,1,6,3,2,90,130,470,1\n"
+        "Style: Hook,DejaVu Sans,52,&H0000D7FF,&H00FFFFFF,&H00000000,&HB0000000,"
+        "-1,0,0,0,100,100,1,0,1,6,3,8,95,95,235,1\n"
+        "Style: Brand,DejaVu Sans,26,&H78FFFFFF,&H78FFFFFF,&H78000000,&H00000000,"
+        "-1,0,0,0,100,100,1,0,1,2,1,7,54,54,118,1\n"
         "\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
@@ -859,19 +1329,27 @@ def generate_ass_subtitles(
         if current:
             gap = w["start"] - current[-1]["end"]
             current_chars = sum(len(x["text"]) for x in current) + len(current) - 1
-            if gap > 0.18 or len(current) >= words_per_chunk or (current_chars + 1 + len(w["text"])) > 18:
+            if gap > 0.18 or len(current) >= words_per_chunk or (current_chars + 1 + len(w["text"])) > 16:
                 chunks.append(current)
                 current = []
         current.append(w)
     if current:
         chunks.append(current)
 
+    total_end_s = max((float(w.get("end") or 0.0) for w in word_events), default=15.0) + 1.0
     lines = [header]
+    lines.append(f"Dialogue: 2,0:00:00.00,{_format_ass_time(total_end_s)},Brand,,0,0,0,,@geoserene\n")
+
     if hook_banner:
         clean_hook = hook_banner.strip().replace("{", "(").replace("}", ")").upper()
-        if len(clean_hook) > 55:
-            clean_hook = clean_hook[:52].rsplit(" ", 1)[0] + "..."
-        lines.append(f"Dialogue: 1,0:00:00.00,0:00:02.60,Hook,,0,0,0,,{clean_hook}\n")
+        if len(clean_hook) > 42:
+            clean_hook = clean_hook[:39].rsplit(" ", 1)[0]
+        if len(clean_hook) > 22 and " " in clean_hook:
+            hw = clean_hook.split()
+            hmid = (len(hw) + 1) // 2
+            clean_hook = "\\N".join([" ".join(hw[:hmid]), " ".join(hw[hmid:])])
+        hook_anim = r"{\fscx88\fscy88\t(0,110,\fscx103\fscy103)\t(110,180,\fscx100\fscy100)\fad(60,180)}"
+        lines.append(f"Dialogue: 1,0:00:00.00,0:00:02.85,Hook,,0,0,0,,{hook_anim}{clean_hook}\n")
 
     for i, chunk in enumerate(chunks):
         start_s = chunk[0]["start"]
@@ -885,8 +1363,11 @@ def generate_ass_subtitles(
         if len(words_upper) > 1 and len(joined) > 14:
             mid = len(words_upper) // 2
             joined = "\\N".join([" ".join(words_upper[:mid]), " ".join(words_upper[mid:])])
+        is_gold = bool(_VIRAL_GOLD_WORD_RE.search(joined))
+        color_tag = r"\c&H0000D7FF&" if is_gold else ""
+        pop_tag = "{" + r"\fscx92\fscy92\t(0,70,\fscx100\fscy100)" + color_tag + "}"
         lines.append(
-            f"Dialogue: 0,{_format_ass_time(start_s)},{_format_ass_time(end_s)},Default,,0,0,0,,{joined}\n"
+            f"Dialogue: 0,{_format_ass_time(start_s)},{_format_ass_time(end_s)},Default,,0,0,0,,{pop_tag}{joined}\n"
         )
 
     with open(safe_ass, "w", encoding="utf-8") as f:
@@ -1029,52 +1510,96 @@ def combine_video_with_music_and_voiceover(
     )
     speech_only_dur = max(0.0, voice_total_duration - VOICE_LEAD_IN_S - VOICE_TAIL_PAD_S)
     target_duration = max(voice_total_duration, 12.0)
-    fade_out_start = max(1.0, target_duration - 0.90)
+    fade_out_start = max(1.0, target_duration - 0.48)
     print(
         f"🎙️ Broadcast voiceover ready: speech={speech_only_dur:.2f}s, "
         f"padded_wav={voice_total_duration:.2f}s, reel_duration={target_duration:.2f}s"
     )
 
+    # Dynamic viral pacing: pattern-interrupt cuts every ~3.0-3.6s across distinct clips (or distinct
+    # timestamps + alternating focal punch-in zooms when only 1 clip is provided) to prevent swipe-aways.
     stitched_video = primary_video
-    if len(safe_videos) > 1:
-        segment_duration = max(2.5, min(4.5, target_duration / len(safe_videos)))
+    try:
+        clip_durs = []
+        for vp in safe_videos:
+            try:
+                cd = float(probe_video_file(vp).get("duration") or 0.0)
+            except Exception:
+                cd = 0.0
+            clip_durs.append(cd if cd > 1.0 else 12.0)
+
+        n_cuts = max(3, min(8, int(round(target_duration / 3.3))))
+        cut_dur = (target_duration + 0.30) / float(n_cuts)
+        zoom_cycle = (1.00, 1.11, 1.05, 1.14)
         clip_inputs = []
         filter_parts = []
         concat_labels = []
-        for idx, vp in enumerate(safe_videos):
-            clip_inputs.extend(["-t", f"{segment_duration:.2f}", "-i", vp])
-            filter_parts.append(
-                f"[{idx}:v]fps=30,"
-                "scale=1080:1920:force_original_aspect_ratio=increase:out_color_matrix=bt709,"
-                "crop=1080:1920,setsar=1,"
-                f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[v{idx}]"
-            )
-            concat_labels.append(f"[v{idx}]")
+        for k in range(n_cuts):
+            ci = k % len(safe_videos)
+            vp = safe_videos[ci]
+            cd = clip_durs[ci]
+            pass_idx = k // len(safe_videos)
+            max_start = max(0.0, cd - cut_dur - 0.15)
+            if max_start > 0.4:
+                if len(safe_videos) == 1:
+                    seek_s = (max_start * k) / float(max(1, n_cuts - 1))
+                else:
+                    seek_s = (pass_idx * (cut_dur * 1.15)) % max_start
+            else:
+                seek_s = 0.0
+            if cd < cut_dur + 0.15:
+                clip_inputs.extend(["-stream_loop", "-1"])
+            elif seek_s > 0.05:
+                clip_inputs.extend(["-ss", f"{seek_s:.2f}"])
+            clip_inputs.extend(["-t", f"{cut_dur:.2f}", "-i", vp])
 
-        stitched_video = os.path.join(temp_dir, "stitched_visual.mp4")
-        concat_fc = ";".join(filter_parts) + f";{''.join(concat_labels)}concat=n={len(safe_videos)}:v=1:a=0[vout]"
+            zoom = zoom_cycle[k % len(zoom_cycle)]
+            sw = int(round((1080 * zoom) / 2.0)) * 2
+            sh = int(round((1920 * zoom) / 2.0)) * 2
+            # Subtle horizontal crop shift on zoomed shots for dynamic NatGeo reframing
+            if k % 4 == 1:
+                crop_expr = "crop=1080:1920:(iw-1080)*0.45:(ih-1920)*0.48"
+            elif k % 4 == 3:
+                crop_expr = "crop=1080:1920:(iw-1080)*0.55:(ih-1920)*0.48"
+            else:
+                crop_expr = "crop=1080:1920:(iw-1080)/2:(ih-1920)/2"
+            filter_parts.append(
+                f"[{k}:v]fps=30,"
+                f"scale={sw}:{sh}:force_original_aspect_ratio=increase:out_color_matrix=bt709,"
+                f"{crop_expr},setsar=1,trim=duration={cut_dur:.2f},setpts=PTS-STARTPTS,"
+                f"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[v{k}]"
+            )
+            concat_labels.append(f"[v{k}]")
+
+        cand_stitched = os.path.join(temp_dir, "stitched_visual.mp4")
+        concat_fc = ";".join(filter_parts) + f";{''.join(concat_labels)}concat=n={n_cuts}:v=1:a=0[vout]"
         subprocess.run(
-            ["ffmpeg", "-y", *clip_inputs, "-filter_complex", concat_fc, "-map", "[vout]",
-             "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", stitched_video],
+            ["ffmpeg", "-y", "-loglevel", "error", *clip_inputs, "-filter_complex", concat_fc, "-map", "[vout]",
+             "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", cand_stitched],
             check=True,
         )
+        stitched_video = cand_stitched
+        print(f"🎬 Dynamic visual cut sequence ready: {n_cuts} cuts ({cut_dur:.1f}s/cut) from {len(safe_videos)} QA-verified clip(s)")
+    except Exception as e:
+        print(f"⚠️ Multi-cut stitch fallback to primary clip ({_redact_secrets(e)[:120]})")
+        stitched_video = primary_video
 
     if _ffmpeg_has_filter("sidechaincompress"):
         filter_complex = (
             f"[1:a]apad,atrim=0:{target_duration:.2f},asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_mix];"
             f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            f"volume=0.14,atrim=0:{target_duration:.2f},asetpts=PTS-STARTPTS[mus_raw];"
-            "[mus_raw][vo_sc]sidechaincompress=threshold=0.025:ratio=5:attack=15:release=400[mus_duck];"
+            f"volume=0.17,atrim=0:{target_duration:.2f},asetpts=PTS-STARTPTS[mus_raw];"
+            "[mus_raw][vo_sc]sidechaincompress=threshold=0.022:ratio=6:attack=12:release=320[mus_duck];"
             f"[vo_mix][mus_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"afade=t=out:st={fade_out_start:.2f}:d=0.85[out]"
+            f"afade=t=out:st={fade_out_start:.2f}:d=0.45[out]"
         )
     else:
         filter_complex = (
             f"[1:a]apad,atrim=0:{target_duration:.2f},asetpts=PTS-STARTPTS[vo_mix];"
             f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            f"volume=0.10,atrim=0:{target_duration:.2f},asetpts=PTS-STARTPTS[mus_low];"
+            f"volume=0.12,atrim=0:{target_duration:.2f},asetpts=PTS-STARTPTS[mus_low];"
             f"[vo_mix][mus_low]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"afade=t=out:st={fade_out_start:.2f}:d=0.85[out]"
+            f"afade=t=out:st={fade_out_start:.2f}:d=0.45[out]"
         )
     inputs = [stitched_video, paced_voice_wav, music_path]
 
@@ -1082,8 +1607,8 @@ def combine_video_with_music_and_voiceover(
         "[0:v]fps=30,"
         "scale=1080:1920:force_original_aspect_ratio=increase:out_color_matrix=bt709,"
         "crop=1080:1920,setsar=1,"
-        "eq=contrast=1.06:saturation=1.14,"
-        "unsharp=5:5:0.5:5:5:0.0,"
+        "eq=contrast=1.08:saturation=1.20:brightness=0.01,"
+        "unsharp=5:5:0.65:5:5:0.0,"
         "vignette=PI/6,"
         "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
@@ -1319,9 +1844,11 @@ def ensure_long_lived_ig_token() -> str:
     """
     Checks the current IG_ACCESS_TOKEN expiration via /debug_token.
     Automatically exchanges/refreshes <45-day tokens when FB_APP_ID & FB_APP_SECRET are set.
+    Tracks validity in `_LAST_IG_TOKEN_VALID` so `check_platform_tokens()` fails loudly on expired tokens.
     """
-    global IG_ACCESS_TOKEN
+    global IG_ACCESS_TOKEN, _LAST_IG_TOKEN_VALID
     if not IG_ACCESS_TOKEN:
+        _LAST_IG_TOKEN_VALID = False
         return ""
 
     fb_app_id = (os.getenv("FB_APP_ID") or "").strip()
@@ -1335,13 +1862,17 @@ def ensure_long_lived_ig_token() -> str:
             timeout=HTTP_TIMEOUT,
         ).json()
         data = dbg_resp.get("data", {})
-        is_valid = data.get("is_valid", False)
+        is_valid = bool(data.get("is_valid", False))
         expires_at = data.get("expires_at")
 
         if not is_valid:
-            print("⚠️ Instagram token reported invalid/expired by /debug_token.")
+            _LAST_IG_TOKEN_VALID = False
+            err_detail = (data.get("error") or {}).get("message") or (dbg_resp.get("error") or {}).get("message") or ""
+            suffix = f" ({_redact_secrets(err_detail)[:140]})" if err_detail else ""
+            print(f"⚠️ Instagram token reported invalid/expired by /debug_token.{suffix}")
             return IG_ACCESS_TOKEN
 
+        _LAST_IG_TOKEN_VALID = True
         if expires_at == 0:
             print("🔒 Instagram token is a permanent non-expiring Page token.")
             return IG_ACCESS_TOKEN
@@ -1384,6 +1915,7 @@ def ensure_long_lived_ig_token() -> str:
                 os.environ["IG_ACCESS_TOKEN"] = final_token
                 _persist_env_var("IG_ACCESS_TOKEN", final_token)
     except Exception as e:
+        _LAST_IG_TOKEN_VALID = False
         print(f"⚠️ Instagram token check/refresh warning: {_redact_secrets(e)}")
 
     return IG_ACCESS_TOKEN
@@ -1475,6 +2007,51 @@ def post_reel(video_path: str, caption: str, cover_url: str = None, max_attempts
             if attempt < max_attempts:
                 time.sleep(5)
     raise last_err
+
+
+def post_instagram_comment(media_id: str, message: str) -> str:
+    """Best-effort first comment on a freshly published Instagram Reel to kickstart comment velocity."""
+    mid = str(media_id or "").strip()
+    msg = re.sub(r"[<>]", "", (message or "").strip())[:1000]
+    if not _SAFE_IG_ID_RE.match(mid) or not msg or not IG_ACCESS_TOKEN:
+        return ""
+    try:
+        resp = requests.post(
+            f"{BASE_URL}/{mid}/comments",
+            headers={"Authorization": f"Bearer {IG_ACCESS_TOKEN}"},
+            data={"message": msg},
+            timeout=25,
+        )
+        if resp.status_code == 200:
+            cid = str((resp.json() or {}).get("id") or "").strip()
+            if cid:
+                print(f"💬 Instagram first comment posted (id={cid})")
+            return cid
+        print(f"ℹ️ Instagram first comment skipped (HTTP {resp.status_code})")
+    except Exception as e:
+        print(f"ℹ️ Instagram first comment skipped: {_redact_secrets(e)[:120]}")
+    return ""
+
+
+def post_youtube_comment(video_id: str, message: str) -> str:
+    """Best-effort first comment on a freshly published YouTube Short (requires youtube.force-ssl scope)."""
+    vid = str(video_id or "").strip()
+    msg = re.sub(r"[<>]", "", (message or "").strip())[:1000]
+    if not _SAFE_YT_ID_RE.match(vid) or not msg:
+        return ""
+    try:
+        yt = authenticate_youtube()
+        res = yt.commentThreads().insert(
+            part="snippet",
+            body={"snippet": {"videoId": vid, "topLevelComment": {"snippet": {"textOriginal": msg}}}},
+        ).execute()
+        cid = str((res or {}).get("id") or "").strip()
+        if cid:
+            print(f"💬 YouTube first comment posted (id={cid})")
+        return cid
+    except Exception as e:
+        print(f"ℹ️ YouTube first comment skipped (best-effort): {_redact_secrets(e)[:120]}")
+    return ""
 
 
 # ============================================================================
@@ -1692,10 +2269,59 @@ def _is_valid_narration(script: str, topic: str, min_words: int = 42, max_words:
     return True, "ok"
 
 
+VIRAL_HOOK_FORMULAS = (
+    (
+        "shocking_number",
+        "Open with ONE jaw-dropping, real, concrete number or physical measurement about the subject in the very first sentence.",
+    ),
+    (
+        "myth_buster",
+        "Open by flipping a common assumption people hold about the subject (e.g. 'Everyone thinks X, yet...').",
+    ),
+    (
+        "hidden_superpower",
+        "Open by pointing straight at an unbelievable biological weapon or hidden sense visible on the subject.",
+    ),
+    (
+        "human_comparison",
+        "Open with a vivid side-by-side comparison to a human body or everyday object so viewers instantly feel the scale.",
+    ),
+    (
+        "silent_danger",
+        "Open with a gripping survival-stakes second-person moment ('If you ever spot a ...', 'Before its prey even hears a sound...').",
+    ),
+    (
+        "wait_for_twist",
+        "Open with a sharp visual curiosity gap grounded in what the viewer is seeing right now, holding the biggest reveal for sentence 4.",
+    ),
+)
+
+_BORING_CLICHES = (
+    "few wonders on earth",
+    "ultimate underwater survival",
+    "nature engineered this",
+    "extraordinary precision and resilience",
+    "most remarkable ecosystems alive",
+    "delve into",
+    "tapestry of",
+    "in the vast expanse",
+    "let's take a look",
+    "did you know that",
+)
+
+
+def _has_boring_cliche(text: str) -> str:
+    low = (text or "").lower()
+    for phrase in _BORING_CLICHES:
+        if phrase in low:
+            return phrase
+    return ""
+
+
 def _build_fallback_narration(nature: str, fact_context: dict = None, metadata: dict = None) -> str:
     """
-    Deterministic, scientifically grounded 50-72 word National Geographic fallback script
-    built from verified Wikipedia facts so TTS is NEVER tiny, empty, or hallucinated.
+    Deterministic, high-retention 46-68 word fallback script grounded in verified Wikipedia facts
+    so TTS is NEVER tiny, robotic, or hallucinated even if Gemini is temporarily unreachable.
     """
     subject = (nature or "wildlife").strip()
     extract = re.sub(r"\([^)]*\)", "", (fact_context or {}).get("extract") or "")
@@ -1706,24 +2332,27 @@ def _build_fallback_narration(nature: str, fact_context: dict = None, metadata: 
         if 6 <= len(re.findall(r"[A-Za-z0-9']+", seg)) <= 32
     ]
 
-    chosen = []
-    chosen.append(f"Few wonders on Earth command the wild quite like the {subject}.")
+    chosen = [f"Most people scroll right past the {subject} without realizing how extreme it really is."]
     for sent in wiki_sentences[:3]:
-        if sum(len(re.findall(r"[A-Za-z0-9']+", x)) for x in chosen) >= 52:
+        if sum(len(re.findall(r"[A-Za-z0-9']+", x)) for x in chosen) >= 48:
             break
         chosen.append(sent if sent[-1] in ".!?" else sent + ".")
 
-    if sum(len(re.findall(r"[A-Za-z0-9']+", x)) for x in chosen) < 44:
+    if sum(len(re.findall(r"[A-Za-z0-9']+", x)) for x in chosen) < 42:
         chosen.append(
-            f"Shaped by millions of years of evolution, every movement of the {subject} reveals extraordinary precision and resilience in its natural habitat."
+            f"Built for raw survival, the {subject} pulls off feats in the wild that no human machine can match."
         )
-    chosen.append(
-        f"Protecting the untamed world of the {subject} keeps one of Earth's most remarkable ecosystems alive."
-    )
+    chosen.append(f"Would you stay calm if you met a wild {subject} face to face?")
     return _ensure_complete_sentences(" ".join(chosen))
 
 
-def generate_video_narration(nature: str, video_url: str, metadata: dict, fact_context: dict = None) -> str:
+def generate_video_narration(
+    nature: str,
+    video_url: str,
+    metadata: dict,
+    fact_context: dict = None,
+    visual_hook: str = "",
+) -> str:
     original_url = (metadata.get("original_url") or "").rstrip("/")
     raw_title = original_url.split("/")[-1] if "/" in original_url else metadata.get("title", "")
     cleaned_title = re.sub(r"-\d+$", "", raw_title).replace("-", " ")
@@ -1731,6 +2360,7 @@ def generate_video_narration(nature: str, video_url: str, metadata: dict, fact_c
 
     tags = metadata.get("tags", [])
     tag_text = ", ".join(tags[:8]) if tags else "wild habitat"
+    scene_note = f"\nWhat viewers literally see on screen right now: {visual_hook}\n" if visual_hook else ""
 
     fact_extract = (fact_context or {}).get("extract", "")
     fact_block = (
@@ -1740,36 +2370,42 @@ def generate_video_narration(nature: str, video_url: str, metadata: dict, fact_c
         else f"\nStrictly state only real, scientifically verified facts about {nature}.\n"
     )
 
+    hook_name, hook_rule = random.choice(VIRAL_HOOK_FORMULAS)
     last_reason = ""
     for attempt in range(1, 4):
         retry_note = (
             f"\nIMPORTANT FIX FOR RETRY {attempt}: Previous draft failed check ({last_reason}). "
-            f"Write 52 to 68 words across 4 to 5 complete sentences explicitly naming '{nature}'."
+            f"Write 48 to 64 words across 4 to 5 punchy complete sentences explicitly naming '{nature}'."
             if last_reason else ""
         )
         prompt = f"""
-You are a senior National Geographic short-form documentary narrator.
+You write 10M-view viral wildlife Instagram Reels & YouTube Shorts voiceovers (BBC Earth awe meets punchy short-form pacing).
 
-Write a rich, gripping, crystal-clear spoken voiceover script of **52 to 68 words** (4 to 5 complete sentences, ~22 seconds spoken) strictly about "{nature}" matching the visual scene "{content_hint}" (elements: {tag_text}).
+Write a gripping, fast-paced spoken script of **48 to 64 words** (4 to 5 short, punchy sentences, ~18–22 seconds spoken) strictly about "{nature}" matching the scene "{content_hint}" (elements: {tag_text}).{scene_note}
 {fact_block}{retry_note}
-Structure for Maximum Viewer Retention:
-1. SENTENCE 1 (0-3s HOOK): Name "{nature}" right away in the first sentence with a specific, astonishing, scientifically true biological or physical fact. NEVER write vague filler like "Think you know this animal?"
-2. SENTENCES 2-4 (DEEP SCIENCE & SURVIVAL): Explain how {nature} hunts, navigates, communicates, or thrives in the wild using vivid, concrete real-world details and numbers.
-3. FINAL SENTENCE (MEMORABLE PAYOFF): Close with a powerful, complete concluding sentence that leaves viewers in awe of {nature}.
+Hook Formula ({hook_name}):
+- {hook_rule}
+
+Viral Retention Arc:
+1. SENTENCE 1 (0–2.5s SCROLL-STOPPER): Hit immediately with a bold, short, specific, TRUE fact naming "{nature}". NO slow textbook intro like "The X glides through the ocean, defined by...".
+2. SENTENCES 2–3 (ESCALATION): Reveal the surprising physics, hunting trick, or anatomy using vivid everyday comparisons and real numbers.
+3. SENTENCE 4 (TWIST / PEAK AWE): Drop the single most mind-blowing, share-worthy detail ("Send this to someone" moment).
+4. SENTENCE 5 (LOOP / PAYOFF): Close with a crisp, unforgettable final punchline or quick debate question that makes people rewatch or comment.
 
 Strict Output Rules:
-- MUST be between 48 and 72 words total (4 to 5 complete sentences).
-- EVERY sentence MUST end with a period (.) or question mark (?).
-- NEVER invent jaws, bites, venom, or traits that {nature} does not possess in real biology.
-- Plain spoken English only: NO markdown, NO stage directions, NO speaker labels, NO ellipses (...), NO emojis.
+- MUST be between 46 and 66 words total (4 to 5 complete sentences). Short sentences beat long clauses!
+- EVERY sentence MUST end with a period (.), exclamation (!), or question mark (?).
+- 100% factually true — NEVER invent venom, bite force, speed, or traits {nature} lacks.
+- ZERO generic AI clichés ("few wonders", "nature engineered", "ultimate survival", "remarkable ecosystems", "delve", "tapestry").
+- Plain spoken English only: NO markdown, NO stage directions, NO labels, NO ellipses (...), NO emojis.
 """.strip()
 
         try:
             messages = [
                 SystemMessage(
                     content=(
-                        "You write 52-68 word, 100% factually accurate National Geographic documentary "
-                        "voiceover scripts. Output only the spoken sentences."
+                        "You write tight 48-64 word, 100% factually accurate viral nature documentary "
+                        "voiceovers. Zero textbook fluff. Output only the spoken sentences."
                     )
                 ),
                 HumanMessage(content=prompt),
@@ -1778,8 +2414,13 @@ Strict Output Rules:
             candidate = _ensure_complete_sentences(response.content.strip())
             valid, reason = _is_valid_narration(candidate, nature)
             if valid:
+                cliche = _has_boring_cliche(candidate)
+                if cliche and attempt < 3:
+                    last_reason = f"contains boring cliché '{cliche}'"
+                    print(f"⚠️ Narration draft {attempt}/3 rejected ({last_reason}); retrying...")
+                    continue
                 wc = len(re.findall(r"[A-Za-z0-9']+", candidate))
-                print(f"📝 Validated Narration ({wc} words): {candidate}")
+                print(f"📝 Validated Narration ({wc} words, hook={hook_name}): {candidate}")
                 return candidate
             last_reason = reason
             print(f"⚠️ Narration draft {attempt}/3 rejected ({reason}); retrying...")
@@ -1793,30 +2434,62 @@ Strict Output Rules:
     return fallback
 
 
-def generate_caption_from_narration(narration: str, title: str) -> str:
+def _topic_hashtag(topic: str) -> str:
+    slug = re.sub(r"[^a-z0-9]", "", (topic or "").lower())
+    return f"#{slug}" if len(slug) >= 3 else "#wildlife"
+
+
+def _build_default_ig_caption(topic: str, title: str, first_comment: str = "") -> str:
+    subj = (topic or "nature").strip()
+    q = first_comment or f"Would you get close to a wild {subj}? YES or NO 👇"
+    tags = list(dict.fromkeys([_topic_hashtag(subj), "#wildlife", "#animalfacts", "#naturelovers", "#geoserene"]))[:5]
+    return (
+        f"{title} 🤯\n"
+        f"{q}\n\n"
+        f"📤 Send this to the friend who never knew this!\n"
+        f"🔖 Save & follow @geoserene for daily wild facts.\n\n"
+        f"{' '.join(tags)}"
+    )
+
+
+def _build_default_yt_description(topic: str, title: str, narration: str, credit_line: str = "") -> str:
+    subj = (topic or "nature").strip()
+    tags = list(dict.fromkeys([_topic_hashtag(subj), "#wildlife", "#animalfacts", "#GeoSerene"]))[:4]
+    parts = [
+        f"{title} — {narration}",
+        "",
+        f"Did you already know this about the {subj}? Comment YES or NO below 👇",
+        "🔔 Subscribe to @GeoSerene for daily HD wildlife stories & ocean documentaries!",
+    ]
+    if credit_line:
+        parts.extend(["", credit_line])
+    parts.extend(["", " ".join(tags)])
+    return "\n".join(parts)[:4900]
+
+
+def generate_caption_from_narration(narration: str, title: str, topic: str = "") -> str:
+    subj_tag = _topic_hashtag(topic) if topic else "#wildlife"
     prompt = f"""
-You're a viral Instagram Reels & YouTube Shorts SEO strategist for @geoserene.
+You're a viral 2025/2026 Instagram Reels growth strategist for @geoserene.
 
 Given:
 TITLE: {title}
 NARRATION: {narration}
 
-Craft a high-reach, SEO-optimized caption with this exact structure:
-1. SEO HOOK LINE: Start with the Title + 1 keyword-rich curiosity sentence summarizing what viewers are watching.
-2. COMMENT TRIGGER: A blank line, then one intriguing, easy-to-answer question for viewers about this specific subject.
-3. SAVE/SHARE CTA: "Save this for later & follow @geoserene for daily wild discoveries."
-4. HASHTAGS: A blank line, then 8-12 focused, space-separated hashtags mixing broad + niche search terms (always include #wildlife #natgeo #animalfacts #naturefacts #shorts #reels).
+Craft a high-reach, DM-share-optimized Instagram Reels caption:
+1. HOOK LINE (<= 110 chars): Punchy curiosity headline before "...more" truncation (can use 1 emoji).
+2. COMMENT TRIGGER: A crisp 1-word answer question ("YES or NO?", "1–10?", "Could you survive?").
+3. Blank line, then a fun **DM-share line** starting with "📤 Send this to the friend who..."
+4. Save/follow line: "🔖 Save & follow @geoserene for daily wild discoveries."
+5. Blank line, then **EXACTLY 5** focused space-separated hashtags (start with {subj_tag} #wildlife #animalfacts and 2 tight niche tags — NEVER spam 10+ hashtags, NO #reels or #shorts).
 
 Rules:
-- Keep every statement 100% consistent with the NARRATION facts.
-- Keep it advertiser-friendly and brand-safe.
-- Do NOT include markdown (*, _, `) or HTML.
-- Keep total length under 1500 characters.
-- Return only the full caption.
+- 100% consistent with NARRATION facts. No markdown (*, _, `) or HTML. Under 900 characters.
+- Return only the caption text.
     """
 
     messages = [
-        SystemMessage(content="You're a seasoned viral social media & SEO strategist for National Geographic."),
+        SystemMessage(content="You're a viral Instagram Reels growth strategist for wildlife accounts."),
         HumanMessage(content=prompt),
     ]
     try:
@@ -1825,45 +2498,214 @@ Rules:
         caption = re.sub(r"<[^>]+>", "", caption)
         caption = re.sub(r"[*_~`]", "", caption)
     except Exception as e:
-        print(f"⚠️ Caption generation failed ({e}); using fallback caption.")
-        caption = f"{title}\n\n{narration}\n\n#wildlife #nature #documentary #shorts #reels"
-    if len(caption) > 4990:
-        caption = caption[:4990].rsplit(" ", 1)[0] + "…"
+        print(f"⚠️ Caption generation failed ({_redact_secrets(e)[:120]}); using viral fallback caption.")
+        caption = _build_default_ig_caption(topic, title)
+    if len(caption) > 2100:
+        caption = caption[:2100].rsplit(" ", 1)[0] + "…"
     return caption.strip()
 
 
 def generate_title_from_narration(narration: str, topic: str = "") -> str:
     topic_line = f"Primary Subject: {topic}\n" if topic else ""
     prompt = f"""
-You are a viral YouTube Shorts & National Geographic SEO headline writer.
+You are a viral YouTube Shorts & Instagram Reels headline writer (10M+ views).
 
 {topic_line}Given this narration:
 \"\"\"{narration}\"\"\"
 
-Write ONE curiosity-driven, factually accurate, search-friendly title (4 to 8 words, strictly under 55 characters) that makes people stop scrolling.
-MUST name the specific animal or natural phenomenon from the narration{f' ({topic})' if topic else ''}.
-NEVER invent facts not present in the narration.
-Keep it 100% advertiser-friendly and family-safe.
+Write ONE irresistible, curiosity-gap, factually accurate title (4 to 8 words, strictly under 52 characters) that forces scrollers to stop.
+- MUST name the specific animal or phenomenon{f' ({topic})' if topic else ''}.
+- Prefer strong angles: "Why ...", "How ... Actually ...", "The Hidden Weapon of ...", "Never Mess With a ...", "This ... Can ...".
+- NEVER use generic clichés like "The Extraordinary Wild ...".
+- NO #shorts, NO #reels, NO channel name, NO HTML, NO markdown, NO quotes.
 
-Return only the title. No HTML. No Markdown. No quotation marks.
+Return only the title.
     """
     messages = [
-        SystemMessage(content="You are a viral, factually accurate wildlife documentary headline writer."),
+        SystemMessage(content="You write high-CTR, factually accurate viral wildlife Shorts titles."),
         HumanMessage(content=prompt),
     ]
     try:
         response = llm.invoke(messages)
         clean_title = re.sub(r"<[^>]+>", "", response.content.splitlines()[0].strip())
+        clean_title = re.sub(r"#(?:shorts|reels)\b", "", clean_title, flags=re.IGNORECASE)
         clean_title = re.sub(r"[*_~`\"'“”]", "", clean_title).strip()
     except Exception as e:
-        print(f"⚠️ Title generation failed ({e}); using fallback title.")
+        print(f"⚠️ Title generation failed ({_redact_secrets(e)[:120]}); using fallback title.")
         clean_title = ""
     if topic:
         topic_tokens = [w for w in re.findall(r"[a-z]+", topic.lower()) if len(w) > 2]
         low_title = clean_title.lower()
         if topic_tokens and not any((t[:-1] if t.endswith("s") and len(t) > 3 else t) in low_title for t in topic_tokens):
-            clean_title = f"The Extraordinary Wild {topic.title()}"[:54]
-    return clean_title or f"Wild {(topic or 'Nature').title()} Up Close"
+            clean_title = f"Why The {topic.title()} Breaks Nature's Rules"[:52]
+    return clean_title[:55] or f"Why The {(topic or 'Wild').title()} Is Unreal"
+
+
+def _make_short_hook_banner(title: str, topic: str) -> str:
+    """Produces a crisp 3-5 word (<=30 char) on-screen 0-2.8s scroll-stopper badge."""
+    raw = re.sub(r"[^\w\s°%!?'-]", "", (title or "").strip())
+    words = raw.split()
+    if 2 <= len(words) <= 5 and len(" ".join(words)) <= 32:
+        return " ".join(words).upper()
+    short = " ".join(words[:4]) if words else f"WILD {topic}"
+    return short[:32].strip().upper()
+
+
+def generate_viral_reel_package(
+    topic: str,
+    video_url: str,
+    metadata: dict,
+    fact_context: dict = None,
+    visual_hook: str = "",
+    credit_line: str = "",
+) -> dict:
+    """
+    Generates the complete platform-tailored viral package in ONE fast Gemini JSON call (~2s):
+      - `narration`: 48-64 word tight hook-escalation-twist-loop voiceover (~18-22s spoken)
+      - `hook_banner`: 3-5 word (<=30 char) 0-2.8s on-screen visual hook badge
+      - `title`: curiosity-gap SEO title (<=52 chars, NO #Shorts spam)
+      - `ig_caption`: Instagram Reels caption (hook + debate Q + DM-share trigger + save CTA + 5 hashtags)
+      - `yt_description`: YouTube Shorts SEO description (keyword sentences + Q + credit + 4 hashtags, NO #reels)
+      - `yt_tags`: 10-14 high-intent search tags
+      - `first_comment`: 1-word-answer poll/debate comment posted right after launch on IG & YT
+      - `hook_style`: which proven viral hook formula was used
+
+    Seamlessly falls back to the individual validated generators if the bundled JSON call fails.
+    """
+    hook_name, hook_rule = random.choice(VIRAL_HOOK_FORMULAS)
+    subj_tag = _topic_hashtag(topic)
+    fact_extract = (fact_context or {}).get("extract", "")
+    scene_note = f"What viewers literally see on screen right now: {visual_hook}\n" if visual_hook else ""
+    fact_note = (
+        f"Verified scientific facts (NEVER contradict or invent fake biology):\n{fact_extract}\n"
+        if fact_extract else f"Use only 100% real, scientifically verified facts about {topic}.\n"
+    )
+
+    prompt = (
+        f"You are the creative director behind a 10M-view viral wildlife Reels & Shorts channel (@GeoSerene).\n"
+        f"Subject: \"{topic}\"\n"
+        f"{scene_note}{fact_note}"
+        f"Selected Hook Formula ({hook_name}): {hook_rule}\n\n"
+        "Return strict JSON ONLY with these exact keys:\n"
+        "{\n"
+        '  "narration": "48 to 64 words, 4 to 5 SHORT punchy spoken sentences (~19s). '
+        'Sentence 1 MUST stop the scroll immediately and name the subject with a shocking true fact (no boring encyclopedia opener). '
+        'Sentences 2-3: vivid science/numbers/everyday comparison. '
+        'Sentence 4: mind-blowing twist. '
+        'Sentence 5: sharp loop/payoff or debate question. Plain English only: NO emojis, NO markdown, NO ellipses (...).",\n'
+        '  "hook_banner": "3 to 5 PUNCHY words (max 28 chars) displayed on-screen at 0-2.8s for silent scrollers (e.g. \'360° VISION PREDATOR\', \'BOILS WATER IN 1 PUNCH\'). NO emojis.",\n'
+        '  "title": "Curiosity-gap title, 4 to 8 words, strictly <= 52 chars, naming the subject. NO #shorts, NO quotes, NO clichés like \'The Extraordinary Wild\'.",\n'
+        '  "ig_hook": "1 punchy Instagram caption first line (<= 100 chars, max 1 emoji) that creates curiosity.",\n'
+        '  "share_prompt": "1 playful DM-share prompt starting with \'Send this to the friend who...\' (<= 95 chars).",\n'
+        '  "first_comment": "1 fun, easy-to-answer debate/poll question about this specific subject (YES/NO, 1-10, or pick A vs B, <= 120 chars, 1 emoji).",\n'
+        '  "niche_tags": ["2 lowercase single-word hashtags without # specific to this animal/habitat, e.g. oceanlife, apex"],\n'
+        '  "yt_tags": ["8 to 10 lowercase search phrases people type on YouTube Shorts for this animal"]\n'
+        "}\n"
+    )
+
+    try:
+        resp = llm.invoke(
+            [
+                SystemMessage(content="You return valid JSON only for viral, 100% factually accurate wildlife Reels & Shorts."),
+                HumanMessage(content=prompt),
+            ],
+            response_mime_type="application/json",
+        )
+        raw = re.sub(r"^```(?:json)?|```$", "", resp.content.strip(), flags=re.IGNORECASE | re.MULTILINE).strip()
+        pkg = json.loads(raw)
+        narration = _ensure_complete_sentences(str(pkg.get("narration") or "").strip())
+        valid, reason = _is_valid_narration(narration, topic)
+        cliche = _has_boring_cliche(narration)
+        if valid and not cliche:
+            title = re.sub(r"<[^>]+>|[*_~`\"'“”]", "", str(pkg.get("title") or "")).strip()
+            title = re.sub(r"#(?:shorts|reels)\b", "", title, flags=re.IGNORECASE).strip()[:55]
+            topic_tokens = [w for w in re.findall(r"[a-z]+", topic.lower()) if len(w) > 2]
+            if not title or (topic_tokens and not any((t[:-1] if t.endswith("s") and len(t) > 3 else t) in title.lower() for t in topic_tokens)):
+                title = generate_title_from_narration(narration, topic=topic)
+
+            hook_banner = re.sub(r"[^\w\s°%!?'-]", "", str(pkg.get("hook_banner") or "")).strip()[:32].upper()
+            if len(hook_banner.split()) < 2:
+                hook_banner = _make_short_hook_banner(title, topic)
+
+            first_comment = re.sub(r"<[^>]+>|[*_~`]", "", str(pkg.get("first_comment") or "")).strip()[:180]
+            if not first_comment:
+                first_comment = f"Be honest — would you get close to a wild {topic}? YES or NO 👇"
+
+            ig_hook = re.sub(r"<[^>]+>|[*_~`]", "", str(pkg.get("ig_hook") or "")).strip()[:120] or f"{title} 🤯"
+            share_prompt = re.sub(r"<[^>]+>|[*_~`]", "", str(pkg.get("share_prompt") or "")).strip()[:120]
+            if not share_prompt:
+                share_prompt = "Send this to the friend who never knew this! 😂"
+
+            raw_niche = pkg.get("niche_tags") if isinstance(pkg.get("niche_tags"), list) else []
+            extra_tags = []
+            for t in raw_niche:
+                clean_t = re.sub(r"[^a-z0-9]", "", str(t).lower())
+                if len(clean_t) >= 3 and clean_t not in ("reels", "shorts", "fyp", "viral"):
+                    extra_tags.append(f"#{clean_t}")
+            ig_tags = list(dict.fromkeys([subj_tag, "#wildlife", "#animalfacts"] + extra_tags + ["#naturelovers", "#geoserene"]))[:5]
+            ig_caption = (
+                f"{ig_hook}\n"
+                f"{first_comment}\n\n"
+                f"📤 {share_prompt}\n"
+                f"🔖 Save & follow @geoserene for daily wild discoveries.\n\n"
+                f"{' '.join(ig_tags)}"
+            )
+
+            yt_tags_raw = pkg.get("yt_tags") if isinstance(pkg.get("yt_tags"), list) else []
+            topic_words = [w.lower() for w in re.findall(r"[a-zA-Z]+", topic) if len(w) > 2]
+            yt_tags = list(dict.fromkeys(
+                topic_words
+                + [topic.lower(), f"{topic.lower()} facts"]
+                + [re.sub(r"[<>,]", "", str(x).strip().lower())[:30] for x in yt_tags_raw if str(x).strip()]
+                + ["wildlife", "animal facts", "nature facts", "documentary", "wild animals", "geoserene"]
+            ))[:15]
+            yt_hashtags = list(dict.fromkeys([subj_tag, "#wildlife", "#animalfacts", "#GeoSerene"]))[:4]
+            yt_desc_lines = [
+                f"{title} — {narration}",
+                "",
+                f"💬 {first_comment}",
+                "🔔 Subscribe to @GeoSerene for daily HD wildlife stories & documentaries!",
+            ]
+            if credit_line:
+                yt_desc_lines.extend(["", credit_line])
+            yt_desc_lines.extend(["", " ".join(yt_hashtags)])
+            yt_description = "\n".join(yt_desc_lines)[:4900]
+
+            wc = len(re.findall(r"[A-Za-z0-9']+", narration))
+            print(f"🚀 Viral Reel package generated in 1 call (hook={hook_name}, {wc} words, banner='{hook_banner}')")
+            return {
+                "narration": narration,
+                "hook_banner": hook_banner,
+                "title": title,
+                "ig_caption": ig_caption,
+                "yt_description": yt_description,
+                "yt_tags": yt_tags,
+                "first_comment": first_comment,
+                "hook_style": hook_name,
+            }
+        print(f"⚠️ Bundled viral script rejected ({cliche or reason}); falling back to individual generators.")
+    except Exception as e:
+        print(f"⚠️ Bundled viral package fallback ({_redact_secrets(e)[:120]})")
+
+    narration = generate_video_narration(topic, video_url, metadata, fact_context=fact_context, visual_hook=visual_hook)
+    title = generate_title_from_narration(narration, topic=topic)
+    first_comment = f"Be honest — would you get close to a wild {topic}? YES or NO 👇"
+    ig_caption = generate_caption_from_narration(narration, title, topic=topic)
+    yt_description = _build_default_yt_description(topic, title, narration, credit_line=credit_line)
+    topic_words = [w.lower() for w in re.findall(r"[a-zA-Z]+", topic) if len(w) > 2]
+    yt_tags = list(dict.fromkeys(
+        topic_words + [topic.lower(), f"{topic.lower()} facts", "wildlife", "animal facts", "nature facts", "wild animals", "geoserene"]
+    ))[:15]
+    return {
+        "narration": narration,
+        "hook_banner": _make_short_hook_banner(title, topic),
+        "title": title,
+        "ig_caption": ig_caption,
+        "yt_description": yt_description,
+        "yt_tags": yt_tags,
+        "first_comment": first_comment,
+        "hook_style": hook_name,
+    }
 
 
 def generate_long_video_metadata(topic: str, metadata: dict, duration_s: float, fact_context: dict = None) -> dict:
@@ -2603,8 +3445,17 @@ def fetch_loc_public_domain_videos(
                 continue
             mp4_url = ""
             for res_entry in item.get("resources") or []:
-                for files_group in res_entry.get("files") or []:
+                if not isinstance(res_entry, dict):
+                    continue
+                files_list = res_entry.get("files")
+                if not isinstance(files_list, list):
+                    continue
+                for files_group in files_list:
+                    if not isinstance(files_group, list):
+                        continue
                     for fobj in files_group:
+                        if not isinstance(fobj, dict):
+                            continue
                         u = str(fobj.get("url") or "")
                         if u.startswith("https://") and u.lower().endswith(".mp4"):
                             mp4_url = u
@@ -2727,30 +3578,192 @@ def download_video(video_url: str, output_dir="videos", suffix: str = "", timeou
     return ""
 
 
+def _gather_reel_candidates(query: str, max_per_source: int = 6) -> list:
+    """
+    Collects high-resolution stock Reel candidates for `query`, strongly prioritizing cinematic
+    portrait HD/4K Pexels & Pixabay clips BEFORE any secondary source (never pulls .ogv lab clips).
+    """
+    seen_urls = set()
+    pool = []
+
+    def _add(items):
+        for u, m in items or []:
+            if not u or u in seen_urls or is_duplicate_video(u):
+                continue
+            blocked, _ = is_blocked_reel_source(u, metadata=m)
+            if blocked:
+                continue
+            seen_urls.add(u)
+            pool.append((u, m))
+
+    _add(fetch_pexels_videos(query=query, min_duration=5, max_duration=55, max_results=max_per_source, orientation="portrait"))
+    _add(fetch_pixabay_videos(query=query, min_duration=5, max_duration=55, max_results=max_per_source))
+    if len(pool) < 4:
+        _add(fetch_pexels_videos(query=query, min_duration=5, max_duration=55, max_results=4, orientation="landscape"))
+
+    # Prefer native vertical (height > width) >=1080p first, then high-res landscape >=1080p
+    pool.sort(
+        key=lambda item: _score_video_candidate(int(item[1].get("width") or 0), int(item[1].get("height") or 0)),
+        reverse=True,
+    )
+    return pool
+
+
+def fetch_and_download_reel_clips(
+    target_clips: int = REEL_TARGET_CLIPS,
+    max_topics: int = 12,
+    max_downloads_per_topic: int = 6,
+    exclude_topics: set = None,
+    topic_override: str = "",
+    record_history: bool = True,
+    use_vision: bool = True,
+) -> dict:
+    """
+    Stock-first, fail-closed multi-clip Reel discovery with 2-stage 'Reel-Worthy' QA Gate:
+    - Rotates through high-virality `VIRAL_PRIORITY_TOPICS` (skipping recently posted topics).
+    - Downloads candidate HD clips (Pexels portrait -> Pixabay -> Pexels 1080p landscape).
+    - Runs `verify_reel_video_quality()` (resolution, effective 9:16 crop, fps, bitrate, sharpness,
+      black-bar check, motion, AND Gemini Vision 1..10 curator) on every single clip.
+    - Immediately deletes rejected clips and refuses to publish mediocre/blurry/off-topic footage.
+    - Keeps up to `target_clips` distinct verified clips for the SAME topic, putting the highest
+      Gemini Vision score clip FIRST as the 0-3s visual hook.
+    - Records accepted URLs in `history.txt` ONLY after passing QA.
+    """
+    excluded = {str(t).strip().lower() for t in (exclude_topics or set()) if t}
+    primary_pool = [t for t in VIRAL_PRIORITY_TOPICS if t.lower() not in excluded]
+    secondary_pool = [t for t in WILDLIFE_TOPICS if t.lower() not in excluded and t not in primary_pool]
+    random.shuffle(primary_pool)
+    random.shuffle(secondary_pool)
+    ordered_topics = primary_pool + secondary_pool
+    if not ordered_topics:
+        ordered_topics = list(VIRAL_PRIORITY_TOPICS)
+        random.shuffle(ordered_topics)
+
+    override_clean = re.sub(r"[^A-Za-z0-9\s\-]", "", (topic_override or "").strip())[:48]
+    if override_clean:
+        ordered_topics = [override_clean] + [t for t in ordered_topics if t.lower() != override_clean.lower()]
+
+    best_single_fallback = None
+    want = max(1, int(target_clips))
+
+    for t_idx, query in enumerate(ordered_topics[:max_topics], start=1):
+        print(f"🔁 Reel Topic {t_idx}/{min(max_topics, len(ordered_topics))}: Searching QA-worthy HD clips for '{query}'")
+        try:
+            candidates = _gather_reel_candidates(query, max_per_source=6)
+        except Exception as e:
+            print(f"⚠️ Candidate search error for '{query}': {_redact_secrets(e)[:120]}")
+            continue
+        if not candidates:
+            print(f"ℹ️ No unposted HD stock candidates for '{query}'; trying next topic.")
+            continue
+
+        verified = []
+        tried_dl = 0
+        for video_url, meta in candidates:
+            if len(verified) >= want or tried_dl >= max_downloads_per_topic:
+                break
+            tried_dl += 1
+            local_path = download_video(video_url, suffix=f"_reel_{tried_dl}", max_bytes=160_000_000)
+            if not local_path:
+                continue
+            ok, reason, report = verify_reel_video_quality(
+                local_path,
+                topic=query,
+                metadata=meta,
+                min_duration=REEL_MIN_DURATION_S,
+                use_vision=use_vision,
+                video_url=video_url,
+            )
+            if not ok:
+                print(f"🚫 QA REJECTED '{query}' clip #{tried_dl} ({meta.get('source', '?')}): {reason}")
+                try:
+                    if os.path.exists(local_path):
+                        os.remove(local_path)
+                except OSError:
+                    pass
+                continue
+            report["url"] = video_url
+            v_score = int(report.get("vision_score") or 0)
+            print(
+                f"✅ QA APPROVED '{query}' clip {len(verified) + 1}/{want} "
+                f"({meta.get('source', '?')}, {report['width']}x{report['height']}@{report['fps']}fps, "
+                f"{report['bit_rate_kbps']}kbps, sharp={report.get('avg_sharpness')}, "
+                f"motion={report.get('motion')}, vision={v_score}/10): {report.get('vision_reason', 'ok')}"
+            )
+            verified.append((v_score, int(report["is_portrait"]), report.get("avg_sharpness", 0.0), video_url, meta, local_path, report))
+
+        if not verified:
+            print(f"⚠️ 0 candidates passed Reel QA for '{query}'; moving to next viral topic.")
+            continue
+
+        # Sort highest Gemini Vision score + native portrait + sharpness FIRST for the 0-3s hook
+        verified.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        bundle = {
+            "topic": query,
+            "video_paths": [v[5] for v in verified],
+            "video_urls": [v[3] for v in verified],
+            "primary_url": verified[0][3],
+            "primary_metadata": verified[0][4],
+            "clip_reports": [v[6] for v in verified],
+            "visual_hook": next((v[6].get("visual_hook") for v in verified if v[6].get("visual_hook")), ""),
+        }
+
+        # Accept immediately when we have >=2 distinct verified clips, explicit topic override, or top-tier 9-10/10 single clip >=6s
+        primary_dur = float(verified[0][6].get("duration") or 0.0)
+        if len(verified) >= 2 or override_clean or (verified[0][0] >= 9 and primary_dur >= REEL_PRIMARY_MIN_DURATION_S):
+            if best_single_fallback is not None:
+                for p in best_single_fallback["video_paths"]:
+                    try:
+                        if os.path.exists(p):
+                            os.remove(p)
+                    except OSError:
+                        pass
+            if record_history:
+                for u in bundle["video_urls"]:
+                    save_video_to_history(u, history_file="history.txt")
+            return bundle
+
+        # Keep best verified single-clip topic as fallback while trying up to 2 more topics for a richer multi-clip Reel
+        if primary_dur >= REEL_PRIMARY_MIN_DURATION_S:
+            if best_single_fallback is None or verified[0][0] > int(best_single_fallback["clip_reports"][0].get("vision_score") or 0):
+                if best_single_fallback is not None:
+                    for p in best_single_fallback["video_paths"]:
+                        try:
+                            if os.path.exists(p):
+                                os.remove(p)
+                        except OSError:
+                            pass
+                best_single_fallback = bundle
+            else:
+                for p in bundle["video_paths"]:
+                    try:
+                        if os.path.exists(p):
+                            os.remove(p)
+                    except OSError:
+                        pass
+            if t_idx >= 3:
+                break
+
+    if best_single_fallback is not None:
+        if record_history:
+            for u in best_single_fallback["video_urls"]:
+                save_video_to_history(u, history_file="history.txt")
+        return best_single_fallback
+
+    raise RuntimeError("❌ Failed to find & QA-approve any Reel-worthy HD video after exhausting topic candidates.")
+
+
 def fetch_and_download_unique_reel_video(attempts: int = 12, record_history: bool = True) -> tuple:
     """
-    Finds AND successfully downloads a unique verified short-form clip BEFORE recording it in history.txt.
-    Prevents burning history entries when an upstream server returns HTTP 429/5xx.
+    Backwards-compatible wrapper returning `(topic, video_url, metadata, video_path)` backed by the
+    strict 2-stage 'Reel-Worthy' QA Gate.
     """
-    topics = list(WILDLIFE_TOPICS)
-    random.shuffle(topics)
-    for attempt in range(attempts):
-        query = topics[attempt % len(topics)]
-        print(f"🔁 Reel Attempt {attempt + 1}/{attempts}: Searching verified clip for '{query}'")
-        try:
-            video_url, metadata = fetch_nature_video(query=query)
-            if not video_url or is_duplicate_video(video_url):
-                continue
-            video_path = download_video(video_url, suffix="_reel")
-            if not video_path:
-                print(f"⚠️ Download failed for '{query}' candidate, trying next topic/source...")
-                continue
-            if record_history:
-                save_video_to_history(video_url, history_file="history.txt")
-            return query, video_url, metadata, video_path
-        except Exception as e:
-            print(f"⚠️ Skipping '{query}': {e}")
-    raise RuntimeError("❌ Failed to find & download a verified unique Reel video after multiple attempts.")
+    bundle = fetch_and_download_reel_clips(
+        target_clips=1,
+        max_topics=attempts,
+        record_history=record_history,
+    )
+    return bundle["topic"], bundle["primary_url"], bundle["primary_metadata"], bundle["video_paths"][0]
 
 
 def fetch_unique_nature_video(attempts=10):
@@ -2879,7 +3892,7 @@ def discover_and_verify_long_horizontal_video(
 # TTS SYNTHESIS
 # ============================================================================
 async def _synthesize_edge_with_subtitles(clean_text: str, selected_voice: str, output_path: str) -> list:
-    communicate = edge_tts.Communicate(clean_text, selected_voice, rate="-2%", boundary="WordBoundary")
+    communicate = edge_tts.Communicate(clean_text, selected_voice, rate="+6%", boundary="WordBoundary")
     word_events = []
     with open(output_path, "wb") as audio_file:
         async for chunk in communicate.stream():
@@ -3049,36 +4062,87 @@ def run_reel_pipeline(
     state: dict,
     upload_instagram: bool = True,
     upload_youtube: bool = True,
+    topic_override: str = "",
 ) -> dict:
     """
-    Generates one vertical 9:16 Reel with verified full-length broadcast narration (-14 LUFS)
-    and publishes to Instagram Reels and/or YouTube Shorts (respecting 1-post/day per channel).
+    Generates one QA-verified, viral multi-cut vertical 9:16 Reel with broadcast narration (-14 LUFS),
+    kinetic captions, platform-native IG/YT packaging, post-render fail-closed QA gate, and auto first
+    comments, publishing to Instagram Reels and/or YouTube Shorts (respecting 1-post/day per channel).
     """
-    random_query, video_url, metadata, video_path = fetch_and_download_unique_reel_video()
-    print(f"Topic: {random_query} | Verified Video: {video_url}")
+    recent_topics = {
+        str(r.get("topic") or "").strip().lower()
+        for r in (state.get("recent_reels") or [])[-14:]
+        if isinstance(r, dict) and r.get("topic")
+    }
+    bundle = fetch_and_download_reel_clips(
+        target_clips=REEL_TARGET_CLIPS,
+        exclude_topics=recent_topics,
+        topic_override=topic_override,
+        record_history=True,
+    )
+    random_query = bundle["topic"]
+    video_paths = bundle["video_paths"]
+    video_url = bundle["primary_url"]
+    metadata = bundle["primary_metadata"]
+    clip_reports = bundle["clip_reports"]
+    visual_hook = bundle.get("visual_hook") or ""
+    top_vision_score = max((int(r.get("vision_score") or 0) for r in clip_reports), default=0)
+    print(
+        f"Topic: {random_query} | Verified Clips: {len(video_paths)} | "
+        f"Top Vision QA: {top_vision_score}/10 | Primary: {video_url}"
+    )
 
-    fact_context = fetch_wildlife_fact(random_query)
-    narration = generate_video_narration(random_query, video_url, metadata, fact_context=fact_context)
-    title = generate_title_from_narration(narration, topic=random_query)
-    caption = generate_caption_from_narration(narration, title)
     credit_line = format_license_credit(metadata)
-    print(f"🏷️ Generated Title: {title}")
+    fact_context = fetch_wildlife_fact(random_query)
+    pkg = generate_viral_reel_package(
+        random_query,
+        video_url,
+        metadata,
+        fact_context=fact_context,
+        visual_hook=visual_hook,
+        credit_line=credit_line,
+    )
+    narration = pkg["narration"]
+    title = pkg["title"]
+    hook_banner = pkg["hook_banner"]
+    ig_caption = pkg["ig_caption"]
+    yt_description = pkg["yt_description"]
+    tags_list = pkg["yt_tags"]
+    first_comment = pkg["first_comment"]
+    hook_style = pkg.get("hook_style", "")
+    print(f"🏷️ Generated Title: {title} | Hook Banner: {hook_banner} | Style: {hook_style}")
+    print(f"💬 First Comment Trigger: {first_comment}")
 
     voiceover_path, subtitle_path = synthesize_text(
         re.sub(r"[*_#~]", "", narration).strip(),
         "voiceover.mp3",
         subtitle_path=os.path.join(BASE_DIR, "captions.ass"),
-        hook_banner=title,
+        hook_banner=hook_banner,
     )
     final_video_path = combine_video_with_music_and_voiceover(
-        video_path, voiceover_path, subtitle_path=subtitle_path,
+        video_paths, voiceover_path, subtitle_path=subtitle_path,
     )
     if not final_video_path or not os.path.exists(final_video_path):
         raise FileNotFoundError("❌ Final narrated Reel video was not generated.")
 
+    ok_final, reason_final, rendered_info = verify_rendered_reel_quality(final_video_path, min_duration_s=10.0)
+    if not ok_final:
+        raise RuntimeError(f"❌ Post-render Reel QA gate rejected upload: {reason_final}")
+    qa_summary = (
+        f"{len(video_paths)} clip(s), vision={top_vision_score}/10, "
+        f"{rendered_info['width']}x{rendered_info['height']}@{rendered_info['fps']}fps, "
+        f"{rendered_info['duration']:.1f}s, {rendered_info['bit_rate_kbps']}kbps, {rendered_info['size_mb']}MB"
+    )
+    print(f"✅ Post-render Reel QA PASS: {qa_summary}")
+
     result = {
         "topic": random_query,
         "title": title,
+        "hook_banner": hook_banner,
+        "hook_style": hook_style,
+        "qa_summary": qa_summary,
+        "vision_score": top_vision_score,
+        "clip_count": len(video_paths),
         "instagram_ok": False,
         "instagram_skipped_daily_cap": not upload_instagram,
         "instagram_url": "",
@@ -3090,32 +4154,31 @@ def run_reel_pipeline(
     }
 
     # 1. Publish to Instagram Reels (if within today's 1-video/day cap)
+    ig_media_id = ""
     if upload_instagram:
         try:
-            _, permalink = post_reel(final_video_path, caption)
+            ig_media_id, permalink = post_reel(final_video_path, ig_caption)
             result["instagram_ok"] = True
             result["instagram_url"] = permalink or "https://www.instagram.com/geoserene/"
             print(f"✅ Instagram Reel uploaded: {result['instagram_url']}")
+            if ig_media_id and first_comment:
+                post_instagram_comment(ig_media_id, first_comment)
         except Exception as e:
             result["instagram_error"] = _redact_secrets(e)
             print(f"::error::Instagram Reel upload failed: {result['instagram_error']}")
     else:
         print("ℹ️ Instagram already has 1 video published today; skipping duplicate Instagram upload.")
 
-    # 2. Publish to YouTube Shorts (if within today's 1-video/day cap)
-    topic_words = [w.lower() for w in re.findall(r"[a-zA-Z]+", random_query) if len(w) > 2]
-    tags_list = list(dict.fromkeys(topic_words + [
-        "wildlife", "natgeo", "animalfacts", "nature", "shorts",
-        "wildlifeconservation", "wildanimals", "earth", "documentary",
-    ]))
-    yt_title = title if "#shorts" in title.lower() else f"{title[:88]} #Shorts"
-    yt_description = f"{caption}\n\n{credit_line}"[:4900]
+    # 2. Publish to YouTube Shorts (clean title without #Shorts clutter; YouTube auto-detects vertical <60s)
+    yt_title = re.sub(r"#(?:shorts|reels)\b", "", title, flags=re.IGNORECASE).strip()[:95]
     if upload_youtube:
         try:
             yt_id = upload_video_to_youtube(final_video_path, title=yt_title, description=yt_description, tags=tags_list)
             result["youtube_short_ok"] = True
             result["youtube_short_url"] = f"https://youtu.be/{yt_id}"
             print(f"✅ YouTube Short uploaded: {result['youtube_short_url']}")
+            if yt_id and first_comment:
+                post_youtube_comment(yt_id, first_comment)
         except Exception as e:
             result["youtube_error"] = _redact_secrets(e)
             print(f"::error::YouTube Short upload failed: {result['youtube_error']}")
@@ -3124,13 +4187,31 @@ def run_reel_pipeline(
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "topic": random_query,
                     "video_url": video_url,
-                    "title": title,
+                    "title": yt_title,
                     "narration": narration,
                     "caption": yt_description,
                     "instagram_url": result["instagram_url"],
                 })
     else:
         print("ℹ️ YouTube already has 1 video published today; keeping YouTube strictly at 1 post/day.")
+
+    # Export QA contact frames + full scorecard JSON artifact for easy visual inspection
+    save_reel_qa_bundle(final_video_path, {
+        "topic": random_query,
+        "title": yt_title,
+        "hook_banner": hook_banner,
+        "hook_style": hook_style,
+        "visual_hook": visual_hook,
+        "narration": narration,
+        "first_comment": first_comment,
+        "ig_caption": ig_caption,
+        "yt_description": yt_description,
+        "clips": clip_reports,
+        "rendered": rendered_info,
+        "instagram_url": result["instagram_url"],
+        "youtube_short_url": result["youtube_short_url"],
+        "published_utc": datetime.now(timezone.utc).isoformat(),
+    })
 
     # 3. Optional Twitter/X cross-post
     if result["instagram_ok"] or result["youtube_short_ok"]:
@@ -3143,8 +4224,11 @@ def run_reel_pipeline(
         "date": _today_utc(),
         "ts": datetime.now(timezone.utc).isoformat(),
         "topic": random_query,
-        "title": title,
+        "title": yt_title,
+        "hook_style": hook_style,
         "source": metadata.get("source", ""),
+        "clips": len(video_paths),
+        "vision_score": top_vision_score,
         "instagram_url": result["instagram_url"],
         "youtube_short_url": result["youtube_short_url"],
     })
@@ -3242,11 +4326,15 @@ def run_long_youtube_pipeline(state: dict, force: bool = False) -> dict:
 
 
 def check_platform_tokens() -> int:
-    """Health-checks both Instagram and YouTube credentials without uploading media."""
+    """Health-checks both Instagram and YouTube credentials without uploading media (fails closed)."""
     ok = True
     if IG_ACCESS_TOKEN and IG_USER_ID:
         ensure_long_lived_ig_token()
-        print("✅ Instagram token check completed.")
+        if _LAST_IG_TOKEN_VALID is False:
+            print("::error::Instagram token is INVALID or EXPIRED — refresh IG_ACCESS_TOKEN immediately.")
+            ok = False
+        else:
+            print("✅ Instagram token check completed.")
     else:
         print("::error::Instagram credentials (IG_ACCESS_TOKEN / IG_USER_ID) are missing.")
         ok = False
@@ -3319,6 +4407,7 @@ def main(argv: list = None) -> int:
     )
     parser.add_argument("--force", action="store_true", help="Bypass the 1-video-per-day per-channel guard (manual test runs only)")
     parser.add_argument("--force-long", action="store_true", help="Force a >8m horizontal YouTube upload on this run")
+    parser.add_argument("--topic", default="", help="Optional specific wildlife/nature topic override (e.g. 'orca', 'snow leopard')")
     args = parser.parse_args(argv)
 
     if args.mode == "check-tokens":
@@ -3385,10 +4474,18 @@ def main(argv: list = None) -> int:
         return 0
 
     # Publish today's vertical Reel (both channels on normal days; IG-only if YT already got today's >8m feature)
-    if ig_allowed and yt_allowed:
+    topic_override = (args.topic or "").strip()
+    if ig_allowed and yt_allowed and not topic_override:
         reel_res = run_reel_pipeline(state)
     else:
-        reel_res = run_reel_pipeline(state, upload_instagram=ig_allowed, upload_youtube=yt_allowed)
+        reel_res = run_reel_pipeline(
+            state, upload_instagram=ig_allowed, upload_youtube=yt_allowed, topic_override=topic_override,
+        )
+
+    if reel_res.get("qa_summary"):
+        summary_lines.append(f"- **Reel QA Gate:** ✅ {reel_res['qa_summary']}")
+    if reel_res.get("hook_banner"):
+        summary_lines.append(f"- **Hook Banner / Title:** `{reel_res['hook_banner']}` — *{reel_res.get('title', '')}*")
 
     if ig_allowed:
         summary_lines.append(
