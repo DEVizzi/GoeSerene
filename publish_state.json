@@ -47,6 +47,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DgaoeL4tlkr/",
       "youtube_short_url": "https://youtu.be/CS0KHFUgS9A"
+    },
+    {
+      "date": "2026-12-03",
+      "ist_date": "2026-12-03",
+      "ts": "2026-12-03T13:00:06.945012+00:00",
+      "published_utc": "2026-12-03T13:00:06.945012+00:00",
+      "from_staged": true,
+      "topic": "flamingo",
+      "title": "Why Flamingos Are Actually Born Grey",
+      "hook_style": "human_comparison",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/DgfLY7evX5W/",
+      "youtube_short_url": "https://youtu.be/j-4NPa5-fEU"
     }
   ],
   "long_videos": []
