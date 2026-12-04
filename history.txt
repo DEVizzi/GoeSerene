@@ -57,3 +57,6 @@ https://videos.pexels.com/video-files/35437372/15013316_1080_1920_100fps.mp4
 https://videos.pexels.com/video-files/30531389/13078249_1080_1920_24fps.mp4
 https://videos.pexels.com/video-files/39599824/16880214_1080_1920_50fps.mp4
 https://videos.pexels.com/video-files/36208213/15354532_1080_1920_30fps.mp4
+https://cdn.pixabay.com/video/2023/06/15/167283-837765337_large.mp4
+https://videos.pexels.com/video-files/37685038/15977954_1080_1920_60fps.mp4
+https://cdn.pixabay.com/video/2022/03/12/110536-689510284_large.mp4

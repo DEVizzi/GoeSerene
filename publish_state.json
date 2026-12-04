@@ -62,6 +62,21 @@
       "vision_score": 8,
       "instagram_url": "https://www.instagram.com/reel/DgfLY7evX5W/",
       "youtube_short_url": "https://youtu.be/j-4NPa5-fEU"
+    },
+    {
+      "date": "2026-12-04",
+      "ist_date": "2026-12-04",
+      "ts": "2026-12-04T13:00:06.048798+00:00",
+      "published_utc": "2026-12-04T13:00:06.048798+00:00",
+      "from_staged": true,
+      "topic": "komodo dragon",
+      "title": "Why Komodo Dragons Are Living Dinosaurs",
+      "hook_style": "myth_buster",
+      "source": "pixabay",
+      "clips": 3,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DghwMaChaLU/",
+      "youtube_short_url": "https://youtu.be/CNbZUT4gPEs"
     }
   ],
   "long_videos": []
