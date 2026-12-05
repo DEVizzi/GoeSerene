@@ -77,6 +77,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DghwMaChaLU/",
       "youtube_short_url": "https://youtu.be/CNbZUT4gPEs"
+    },
+    {
+      "date": "2026-12-05",
+      "ist_date": "2026-12-05",
+      "ts": "2026-12-05T13:00:03.722190+00:00",
+      "published_utc": "2026-12-05T13:00:03.722190+00:00",
+      "from_staged": true,
+      "topic": "hummingbird",
+      "title": "Why This Tiny Hummingbird Is Disappearing Fast",
+      "hook_style": "hidden_superpower",
+      "source": "pexels",
+      "clips": 1,
+      "vision_score": 7,
+      "instagram_url": "",
+      "youtube_short_url": "https://youtu.be/W-osTTkIxTo"
     }
   ],
   "long_videos": []
