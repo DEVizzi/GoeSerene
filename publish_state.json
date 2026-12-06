@@ -92,6 +92,21 @@
       "vision_score": 7,
       "instagram_url": "",
       "youtube_short_url": "https://youtu.be/W-osTTkIxTo"
+    },
+    {
+      "date": "2026-12-06",
+      "ist_date": "2026-12-06",
+      "ts": "2026-12-06T13:00:08.653781+00:00",
+      "published_utc": "2026-12-06T13:00:08.653781+00:00",
+      "from_staged": true,
+      "topic": "octopus",
+      "title": "How This Octopus Melts Through Metal",
+      "hook_style": "hidden_superpower",
+      "source": "pixabay",
+      "clips": 1,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/Dgm5Sk4OH6o/",
+      "youtube_short_url": "https://youtu.be/jqMroQJYbH0"
     }
   ],
   "long_videos": []
