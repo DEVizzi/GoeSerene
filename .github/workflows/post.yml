@@ -11,14 +11,6 @@ name: Auto NatGeo Reel & YouTube Documentary Bot
 # - Runners waking inside [14:15 IST, 18:30 IST] hold cleanly before installing dependencies, prepare the
 #   Instagram resumable container just before 6:30 PM IST, and release IG + YT together right at 6:30 PM IST.
 on:
-  schedule:
-    - cron: "47 21 * * *"   # 21:47 UTC (3:17 AM IST) -> absorbs +11h to +16h queue lag
-    - cron: "13 1 * * *"    # 01:13 UTC (6:43 AM IST) -> absorbs +7.5h to +12.5h queue lag
-    - cron: "19 5 * * *"    # 05:19 UTC (10:49 AM IST) -> absorbs +3.5h to +8.5h queue lag
-    - cron: "23 9 * * *"    # 09:23 UTC (2:53 PM IST) -> absorbs +0h to +4.5h lag
-    - cron: "11 11 * * *"   # 11:11 UTC (4:41 PM IST) -> backup (+0h to +2.5h lag)
-    - cron: "37 12 * * *"   # 12:37 UTC (6:07 PM IST) -> tight backup (+0h to +1h lag)
-
   workflow_dispatch:
     inputs:
       mode:
