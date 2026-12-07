@@ -107,6 +107,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/Dgm5Sk4OH6o/",
       "youtube_short_url": "https://youtu.be/jqMroQJYbH0"
+    },
+    {
+      "date": "2026-12-07",
+      "ist_date": "2026-12-07",
+      "ts": "2026-12-07T13:00:10.520752+00:00",
+      "published_utc": "2026-12-07T13:00:10.520752+00:00",
+      "from_staged": true,
+      "topic": "elephant",
+      "title": "The Hidden Weapon Inside An Elephants Trunk",
+      "hook_style": "hidden_superpower",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/DgpekfIuJGO/",
+      "youtube_short_url": "https://youtu.be/6pnavJBOxy4"
     }
   ],
   "long_videos": []
