@@ -122,6 +122,21 @@
       "vision_score": 8,
       "instagram_url": "https://www.instagram.com/reel/DgpekfIuJGO/",
       "youtube_short_url": "https://youtu.be/6pnavJBOxy4"
+    },
+    {
+      "date": "2026-12-08",
+      "ist_date": "2026-12-08",
+      "ts": "2026-12-08T13:00:06.173091+00:00",
+      "published_utc": "2026-12-08T13:00:06.173091+00:00",
+      "from_staged": true,
+      "topic": "snow leopard",
+      "title": "Why Snow Leopards Never Freeze Solid",
+      "hook_style": "hidden_superpower",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 7,
+      "instagram_url": "https://www.instagram.com/reel/DgsDXkQzrE7/",
+      "youtube_short_url": "https://youtu.be/JjJp05esRWQ"
     }
   ],
   "long_videos": []
