@@ -137,6 +137,21 @@
       "vision_score": 7,
       "instagram_url": "https://www.instagram.com/reel/DgsDXkQzrE7/",
       "youtube_short_url": "https://youtu.be/JjJp05esRWQ"
+    },
+    {
+      "date": "2026-12-09",
+      "ist_date": "2026-12-09",
+      "ts": "2026-12-09T13:00:07.941938+00:00",
+      "published_utc": "2026-12-09T13:00:07.941938+00:00",
+      "from_staged": true,
+      "topic": "sea otter",
+      "title": "How this sea otter survives freezing water",
+      "hook_style": "shocking_number",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 7,
+      "instagram_url": "https://www.instagram.com/reel/DguoKLVCzo5/",
+      "youtube_short_url": "https://youtu.be/FRPekyRqL_0"
     }
   ],
   "long_videos": []
