@@ -152,6 +152,21 @@
       "vision_score": 7,
       "instagram_url": "https://www.instagram.com/reel/DguoKLVCzo5/",
       "youtube_short_url": "https://youtu.be/FRPekyRqL_0"
+    },
+    {
+      "date": "2026-12-10",
+      "ist_date": "2026-12-10",
+      "ts": "2026-12-10T13:00:08.497376+00:00",
+      "published_utc": "2026-12-10T13:00:08.497376+00:00",
+      "from_staged": true,
+      "topic": "macaw",
+      "title": "Why This Macaw Bites Harder Than Dogs",
+      "hook_style": "wait_for_twist",
+      "source": "pexels",
+      "clips": 3,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DgxM887BkI6/",
+      "youtube_short_url": "https://youtu.be/Br7CVL1w128"
     }
   ],
   "long_videos": []

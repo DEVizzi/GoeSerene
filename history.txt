@@ -68,3 +68,6 @@ https://videos.pexels.com/video-files/36832132/15605237_1440_2560_30fps.mp4
 https://videos.pexels.com/video-files/35681378/15121533_1080_1920_30fps.mp4
 https://videos.pexels.com/video-files/34213433/14501125_1080_1920_30fps.mp4
 https://videos.pexels.com/video-files/34945108/14802702_1920_1080_25fps.mp4
+https://videos.pexels.com/video-files/36057303/15291023_1440_2560_24fps.mp4
+https://videos.pexels.com/video-files/12715038/12715038-hd_1080_2048_30fps.mp4
+https://videos.pexels.com/video-files/12715014/12715014-uhd_2160_4096_30fps.mp4
