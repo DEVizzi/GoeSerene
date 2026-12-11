@@ -167,6 +167,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DgxM887BkI6/",
       "youtube_short_url": "https://youtu.be/Br7CVL1w128"
+    },
+    {
+      "date": "2026-12-11",
+      "ist_date": "2026-12-11",
+      "ts": "2026-12-11T13:00:06.549972+00:00",
+      "published_utc": "2026-12-11T13:00:06.549972+00:00",
+      "from_staged": true,
+      "topic": "grizzly bear",
+      "title": "Why You Can Never Outrun A Grizzly Bear",
+      "hook_style": "silent_danger",
+      "source": "pixabay",
+      "clips": 2,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/Dgzxv6cPJZP/",
+      "youtube_short_url": "https://youtu.be/Cs4tMHCMLfI"
     }
   ],
   "long_videos": []
