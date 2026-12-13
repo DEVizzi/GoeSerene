@@ -197,6 +197,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/Dg2Wi1ozjSc/",
       "youtube_short_url": "https://youtu.be/WUO2ebtJPaE"
+    },
+    {
+      "date": "2026-12-13",
+      "ist_date": "2026-12-13",
+      "ts": "2026-12-13T13:00:08.887656+00:00",
+      "published_utc": "2026-12-13T13:00:08.887656+00:00",
+      "from_staged": true,
+      "topic": "red fox",
+      "title": "Why The Red Fox Conquered The Planet",
+      "hook_style": "shocking_number",
+      "source": "pixabay",
+      "clips": 3,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/Dg46eEyzgoJ/",
+      "youtube_short_url": "https://youtu.be/-qJIqzoXUy0"
     }
   ],
   "long_videos": []
