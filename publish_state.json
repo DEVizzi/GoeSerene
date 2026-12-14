@@ -212,6 +212,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/Dg46eEyzgoJ/",
       "youtube_short_url": "https://youtu.be/-qJIqzoXUy0"
+    },
+    {
+      "date": "2026-12-14",
+      "ist_date": "2026-12-14",
+      "ts": "2026-12-14T13:00:08.008757+00:00",
+      "published_utc": "2026-12-14T13:00:08.008757+00:00",
+      "from_staged": true,
+      "topic": "lion",
+      "title": "The hidden weapon on every lions tail",
+      "hook_style": "wait_for_twist",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/Dg7gIvUhBWp/",
+      "youtube_short_url": "https://youtu.be/DxP5kE9iYiE"
     }
   ],
   "long_videos": []
