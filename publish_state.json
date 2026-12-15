@@ -227,6 +227,21 @@
       "vision_score": 8,
       "instagram_url": "https://www.instagram.com/reel/Dg7gIvUhBWp/",
       "youtube_short_url": "https://youtu.be/DxP5kE9iYiE"
+    },
+    {
+      "date": "2026-12-15",
+      "ist_date": "2026-12-15",
+      "ts": "2026-12-15T13:00:07.501275+00:00",
+      "published_utc": "2026-12-15T13:00:07.501275+00:00",
+      "from_staged": true,
+      "topic": "humpback whale",
+      "title": "How Humpback Whales Actually Launch 40 Tons",
+      "hook_style": "shocking_number",
+      "source": "pixabay",
+      "clips": 1,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/Dg-E7WPqsOX/",
+      "youtube_short_url": "https://youtu.be/eGTuUX2mXbs"
     }
   ],
   "long_videos": []
