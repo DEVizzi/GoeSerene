@@ -257,6 +257,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DhApuEvPwZW/",
       "youtube_short_url": "https://youtu.be/VD072mkXN88"
+    },
+    {
+      "date": "2026-12-17",
+      "ist_date": "2026-12-17",
+      "ts": "2026-12-17T13:00:02.865886+00:00",
+      "published_utc": "2026-12-17T13:00:02.865886+00:00",
+      "from_staged": true,
+      "topic": "chameleon",
+      "title": "How Chameleons See The Entire World",
+      "hook_style": "hidden_superpower",
+      "source": "pixabay",
+      "clips": 2,
+      "vision_score": 9,
+      "instagram_url": "",
+      "youtube_short_url": "https://youtu.be/Vl9d5taO3iM"
     }
   ],
   "long_videos": []
