@@ -287,6 +287,21 @@
       "vision_score": 9,
       "instagram_url": "",
       "youtube_short_url": ""
+    },
+    {
+      "date": "2026-12-18",
+      "ist_date": "2026-12-18",
+      "ts": "2026-12-18T13:00:07.154517+00:00",
+      "published_utc": "2026-12-18T13:00:07.154517+00:00",
+      "from_staged": true,
+      "topic": "sea turtle",
+      "title": "Why Most Sea Turtle Species Are Disappearing",
+      "hook_style": "shocking_number",
+      "source": "pexels",
+      "clips": 3,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/DhFzToXtqPW/",
+      "youtube_short_url": "https://youtu.be/KXGFZTXH6vQ"
     }
   ],
   "long_videos": []
