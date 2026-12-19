@@ -302,6 +302,21 @@
       "vision_score": 8,
       "instagram_url": "https://www.instagram.com/reel/DhFzToXtqPW/",
       "youtube_short_url": "https://youtu.be/KXGFZTXH6vQ"
+    },
+    {
+      "date": "2026-12-19",
+      "ist_date": "2026-12-19",
+      "ts": "2026-12-19T13:00:11.108778+00:00",
+      "published_utc": "2026-12-19T13:00:11.108778+00:00",
+      "from_staged": true,
+      "topic": "coral reef",
+      "title": "How Coral Reefs Built an Entire Ocean City",
+      "hook_style": "shocking_number",
+      "source": "pexels",
+      "clips": 3,
+      "vision_score": 7,
+      "instagram_url": "https://www.instagram.com/reel/DhIYGyWtMq7/",
+      "youtube_short_url": "https://youtu.be/KUr-ISuVfF0"
     }
   ],
   "long_videos": []
