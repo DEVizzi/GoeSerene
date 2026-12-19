@@ -161,6 +161,8 @@ def _redact_secrets(text: str) -> str:
     out = str(text or "")
     for env_name in (
         "GOOGLE_API_KEY",
+        "IZAZ246_GEM_API_KEY",
+        "DEVIZZIE_GEM_API_KEY",
         "IG_ACCESS_TOKEN",
         "IG_USER_TOKEN",
         "FB_APP_SECRET",
@@ -222,6 +224,15 @@ class _GeminiResponse:
         self.content = content
 
 
+def _get_gemini_api_keys() -> list:
+    keys = []
+    for k in ("GOOGLE_API_KEY", "GEMINI_API_KEY", "IZAZ246_GEM_API_KEY", "DEVIZZIE_GEM_API_KEY"):
+        v = (os.getenv(k) or "").strip()
+        if v and v not in keys:
+            keys.append(v)
+    return keys
+
+
 class ChatGoogleGenerativeAI:
     def __init__(
         self,
@@ -234,8 +245,8 @@ class ChatGoogleGenerativeAI:
         self.max_output_tokens = max_output_tokens
 
     def invoke(self, messages: list, response_mime_type: str = None) -> _GeminiResponse:
-        api_key = os.getenv("GOOGLE_API_KEY")
-        if not api_key:
+        api_keys = _get_gemini_api_keys()
+        if not api_keys:
             raise ValueError("GOOGLE_API_KEY environment variable is not set.")
         sys_parts = [m.content for m in messages if isinstance(m, SystemMessage)]
         user_parts = [m.content for m in messages if not isinstance(m, SystemMessage)]
@@ -254,64 +265,66 @@ class ChatGoogleGenerativeAI:
             "models/gemini-flash-lite-latest",
             "models/gemini-3.1-flash-lite",
         ]))
-        for candidate_model in model_chain:
-            gen_cfg = dict(base_gen_cfg)
-            short_name = candidate_model.replace("models/", "")
-            # Disable hidden thinking tokens on 2.5/3 flash models so calls finish in ~2s instead of timing out at 60s
-            if short_name.startswith(("gemini-2.5", "gemini-3")):
-                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
-            payload = {
-                "contents": [{"role": "user", "parts": [{"text": "\n\n".join(user_parts)}]}],
-                "generationConfig": gen_cfg,
-            }
-            if sys_parts:
-                payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
-            url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent"
-            try:
-                resp = requests.post(
-                    url,
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json=payload,
-                    timeout=min(HTTP_TIMEOUT, GEMINI_REQUEST_TIMEOUT),
-                )
-                if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
-                    gen_cfg.pop("thinkingConfig", None)
+        for api_key in api_keys:
+            for candidate_model in model_chain:
+                gen_cfg = dict(base_gen_cfg)
+                short_name = candidate_model.replace("models/", "")
+                # Disable hidden thinking tokens on 2.5/3 flash models so calls finish in ~2s instead of timing out at 60s
+                if short_name.startswith(("gemini-2.5", "gemini-3")):
+                    gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+                payload = {
+                    "contents": [{"role": "user", "parts": [{"text": "\n\n".join(user_parts)}]}],
+                    "generationConfig": gen_cfg,
+                }
+                if sys_parts:
+                    payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
+                url = f"https://generativelanguage.googleapis.com/v1beta/{candidate_model}:generateContent"
+                try:
                     resp = requests.post(
                         url,
                         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                         json=payload,
                         timeout=min(HTTP_TIMEOUT, GEMINI_REQUEST_TIMEOUT),
                     )
-            except Exception as e:
-                last_err = e
-                print(f"⚠️ Gemini {short_name} request error ({type(e).__name__}): {_redact_secrets(e)[:120]}")
-                continue
-            if resp.status_code in (404, 429, 500, 502, 503, 504):
-                continue
-            try:
-                resp.raise_for_status()
-            except Exception as e:
-                last_err = e
+                    if resp.status_code == 400 and "thinkingConfig" in gen_cfg:
+                        gen_cfg.pop("thinkingConfig", None)
+                        resp = requests.post(
+                            url,
+                            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                            json=payload,
+                            timeout=min(HTTP_TIMEOUT, GEMINI_REQUEST_TIMEOUT),
+                        )
+                except Exception as e:
+                    last_err = e
+                    print(f"⚠️ Gemini {short_name} request error ({type(e).__name__}): {_redact_secrets(e)[:120]}")
+                    continue
+                if resp.status_code in (404, 429, 500, 502, 503, 504):
+                    continue
                 if resp.status_code in (400, 401, 403):
-                    raise
-                continue
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                continue
-            cand0 = candidates[0]
-            finish_reason = str(cand0.get("finishReason") or "")
-            if finish_reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT"):
-                continue
-            parts = (cand0.get("content") or {}).get("parts") or []
-            non_thought_texts = [
-                str(p.get("text") or "")
-                for p in parts
-                if isinstance(p, dict) and not p.get("thought") and p.get("text")
-            ]
-            text = "".join(non_thought_texts).strip()
-            if text:
-                return _GeminiResponse(text)
+                    last_err = requests.HTTPError(f"HTTP {resp.status_code}", response=resp)
+                    break
+                try:
+                    resp.raise_for_status()
+                except Exception as e:
+                    last_err = e
+                    continue
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    continue
+                cand0 = candidates[0]
+                finish_reason = str(cand0.get("finishReason") or "")
+                if finish_reason in ("SAFETY", "RECITATION", "PROHIBITED_CONTENT"):
+                    continue
+                parts = (cand0.get("content") or {}).get("parts") or []
+                non_thought_texts = [
+                    str(p.get("text") or "")
+                    for p in parts
+                    if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                ]
+                text = "".join(non_thought_texts).strip()
+                if text:
+                    return _GeminiResponse(text)
         if resp is not None:
             resp.raise_for_status()
         if last_err is not None:

@@ -65,6 +65,8 @@ jobs:
       INPUT_TOPIC: ${{ github.event.inputs.topic || '' }}
       WAIT_FOR_TARGET: ${{ github.event_name == 'schedule' && 'true' || ((inputs.wait_for_630pm_ist == true || inputs.wait_for_630pm_ist == 'true') && 'true' || 'false') }}
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      IZAZ246_GEM_API_KEY: ${{ secrets.IZAZ246_GEM_API_KEY }}
+      DEVIZZIE_GEM_API_KEY: ${{ secrets.DEVIZZIE_GEM_API_KEY }}
       IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
       IG_USER_ID: ${{ secrets.IG_USER_ID }}
       IG_USER_TOKEN: ${{ secrets.IG_USER_TOKEN }}

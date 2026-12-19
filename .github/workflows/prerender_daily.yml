@@ -51,6 +51,8 @@ jobs:
       INPUT_TOPIC: ${{ github.event.inputs.topic || '' }}
       INPUT_TARGET_DATE: ${{ github.event.inputs.target_date || '' }}
       GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY }}
+      IZAZ246_GEM_API_KEY: ${{ secrets.IZAZ246_GEM_API_KEY }}
+      DEVIZZIE_GEM_API_KEY: ${{ secrets.DEVIZZIE_GEM_API_KEY }}
       PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
       PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
       COVERR_API_URL: ${{ secrets.COVERR_API_URL }}
