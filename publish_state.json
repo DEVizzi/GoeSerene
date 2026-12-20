@@ -317,6 +317,21 @@
       "vision_score": 7,
       "instagram_url": "https://www.instagram.com/reel/DhIYGyWtMq7/",
       "youtube_short_url": "https://youtu.be/KUr-ISuVfF0"
+    },
+    {
+      "date": "2026-12-20",
+      "ist_date": "2026-12-20",
+      "ts": "2026-12-20T13:00:07.444953+00:00",
+      "published_utc": "2026-12-20T13:00:07.444953+00:00",
+      "from_staged": true,
+      "topic": "bengal tiger",
+      "title": "The Bengal Tiger Secret Weapon",
+      "hook_style": "hidden_superpower",
+      "source": "pexels",
+      "clips": 3,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DhK8EP0tKrC/",
+      "youtube_short_url": "https://youtu.be/djQJmM-HRjk"
     }
   ],
   "long_videos": []
