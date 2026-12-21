@@ -332,6 +332,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DhK8EP0tKrC/",
       "youtube_short_url": "https://youtu.be/djQJmM-HRjk"
+    },
+    {
+      "date": "2026-12-21",
+      "ist_date": "2026-12-21",
+      "ts": "2026-12-21T13:00:07.430613+00:00",
+      "published_utc": "2026-12-21T13:00:07.430613+00:00",
+      "from_staged": true,
+      "topic": "hummingbird",
+      "title": "Why Hummingbirds Are Living At Maximum Speed",
+      "hook_style": "human_comparison",
+      "source": "pexels",
+      "clips": 3,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/DhNhsNogm1-/",
+      "youtube_short_url": "https://youtu.be/JCg4EU6hanI"
     }
   ],
   "long_videos": []
