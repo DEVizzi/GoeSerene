@@ -347,6 +347,21 @@
       "vision_score": 8,
       "instagram_url": "https://www.instagram.com/reel/DhNhsNogm1-/",
       "youtube_short_url": "https://youtu.be/JCg4EU6hanI"
+    },
+    {
+      "date": "2026-12-22",
+      "ist_date": "2026-12-22",
+      "ts": "2026-12-22T13:00:07.564104+00:00",
+      "published_utc": "2026-12-22T13:00:07.564104+00:00",
+      "from_staged": true,
+      "topic": "octopus",
+      "title": "Why The Octopus Is A Living Shape Shifter",
+      "hook_style": "myth_buster",
+      "source": "pixabay",
+      "clips": 2,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DhQGfMEB5Z-/",
+      "youtube_short_url": "https://youtu.be/XV_bAJgfdLc"
     }
   ],
   "long_videos": []
