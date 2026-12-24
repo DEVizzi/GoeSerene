@@ -377,6 +377,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DhSrSK6oQV3/",
       "youtube_short_url": "https://youtu.be/sR61iejO2F0"
+    },
+    {
+      "date": "2026-12-24",
+      "ist_date": "2026-12-24",
+      "ts": "2026-12-24T13:00:07.521690+00:00",
+      "published_utc": "2026-12-24T13:00:07.521690+00:00",
+      "from_staged": true,
+      "topic": "komodo dragon",
+      "title": "Why You\u2019d Never Survive A Komodo Dragon",
+      "hook_style": "human_comparison",
+      "source": "pixabay",
+      "clips": 3,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DhVQFHrJKpC/",
+      "youtube_short_url": "https://youtu.be/4FPm2BKK6DY"
     }
   ],
   "long_videos": []
