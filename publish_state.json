@@ -392,6 +392,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DhVQFHrJKpC/",
       "youtube_short_url": "https://youtu.be/4FPm2BKK6DY"
+    },
+    {
+      "date": "2026-12-25",
+      "ist_date": "2026-12-25",
+      "ts": "2026-12-25T13:00:07.302858+00:00",
+      "published_utc": "2026-12-25T13:00:07.302858+00:00",
+      "from_staged": true,
+      "topic": "cheetah",
+      "title": "Why Cheetahs Are Hunting In The Snow",
+      "hook_style": "silent_danger",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/DhX04IRiftj/",
+      "youtube_short_url": "https://youtu.be/vY3BgNnlEKw"
     }
   ],
   "long_videos": []

@@ -107,3 +107,5 @@ https://cdn.pixabay.com/video/2023/07/20/172331-847111430_large.mp4
 https://cdn.pixabay.com/video/2023/06/15/167284-837765342_large.mp4
 https://cdn.pixabay.com/video/2023/06/15/167290-837765364_large.mp4
 https://videos.pexels.com/video-files/37685038/15977953_720_1280_60fps.mp4
+https://videos.pexels.com/video-files/41872847/17941788_1080_1920_30fps.mp4
+https://videos.pexels.com/video-files/34833591/14765117_1080_1920_24fps.mp4
