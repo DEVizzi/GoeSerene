@@ -437,6 +437,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/Dhc9xBcSwt8/",
       "youtube_short_url": "https://youtu.be/SRy2-b55bNw"
+    },
+    {
+      "date": "2026-12-28",
+      "ist_date": "2026-12-28",
+      "ts": "2026-12-28T13:00:11.005409+00:00",
+      "published_utc": "2026-12-28T13:00:11.005409+00:00",
+      "from_staged": true,
+      "topic": "crocodile",
+      "title": "Why Crocodiles Are Living Dinosaurs",
+      "hook_style": "wait_for_twist",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/DhfjQ3esYvg/",
+      "youtube_short_url": "https://youtu.be/oOXIjx68EWQ"
     }
   ],
   "long_videos": []
