@@ -452,6 +452,21 @@
       "vision_score": 8,
       "instagram_url": "https://www.instagram.com/reel/DhfjQ3esYvg/",
       "youtube_short_url": "https://youtu.be/oOXIjx68EWQ"
+    },
+    {
+      "date": "2026-12-29",
+      "ist_date": "2026-12-29",
+      "ts": "2026-12-29T13:00:08.530395+00:00",
+      "published_utc": "2026-12-29T13:00:08.530395+00:00",
+      "from_staged": true,
+      "topic": "waterfall",
+      "title": "How This Hidden Jungle Waterfall Forms",
+      "hook_style": "wait_for_twist",
+      "source": "pexels",
+      "clips": 3,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DhiIDyBiMnu/",
+      "youtube_short_url": "https://youtu.be/LFNnamowUQA"
     }
   ],
   "long_videos": []

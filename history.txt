@@ -113,3 +113,6 @@ https://cdn.pixabay.com/video/2026/11/25/391483_large.mp4
 https://cdn.pixabay.com/video/2023/07/25/173139-848555633_large.mp4
 https://videos.pexels.com/video-files/30852996/13193861_1080_1920_30fps.mp4
 https://videos.pexels.com/video-files/30852995/13193862_1080_1920_30fps.mp4
+https://videos.pexels.com/video-files/28798096/12480265_1080_1920_30fps.mp4
+https://videos.pexels.com/video-files/31002853/13252265_1080_1920_60fps.mp4
+https://videos.pexels.com/video-files/16754842/16754842-hd_1080_1920_30fps.mp4
