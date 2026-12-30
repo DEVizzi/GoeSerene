@@ -467,6 +467,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DhiIDyBiMnu/",
       "youtube_short_url": "https://youtu.be/LFNnamowUQA"
+    },
+    {
+      "date": "2026-12-30",
+      "ist_date": "2026-12-30",
+      "ts": "2026-12-30T13:00:06.033565+00:00",
+      "published_utc": "2026-12-30T13:00:06.033565+00:00",
+      "from_staged": true,
+      "topic": "flamingo",
+      "title": "Why Flamingos Drink Boiling Water",
+      "hook_style": "hidden_superpower",
+      "source": "pexels",
+      "clips": 2,
+      "vision_score": 8,
+      "instagram_url": "https://www.instagram.com/reel/Dhks2iUyyhb/",
+      "youtube_short_url": "https://youtu.be/YeEkTxpTOAA"
     }
   ],
   "long_videos": []
