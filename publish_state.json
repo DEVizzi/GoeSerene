@@ -482,6 +482,21 @@
       "vision_score": 8,
       "instagram_url": "https://www.instagram.com/reel/Dhks2iUyyhb/",
       "youtube_short_url": "https://youtu.be/YeEkTxpTOAA"
+    },
+    {
+      "date": "2026-12-31",
+      "ist_date": "2026-12-31",
+      "ts": "2026-12-31T13:00:07.566958+00:00",
+      "published_utc": "2026-12-31T13:00:07.566958+00:00",
+      "from_staged": true,
+      "topic": "humpback whale",
+      "title": "Why This Giant Whale Actually Flies",
+      "hook_style": "myth_buster",
+      "source": "pixabay",
+      "clips": 1,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/DhnRpUVgv90/",
+      "youtube_short_url": "https://youtu.be/Lx6CUY3GMzk"
     }
   ],
   "long_videos": []
