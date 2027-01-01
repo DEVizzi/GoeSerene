@@ -497,6 +497,21 @@
       "vision_score": 9,
       "instagram_url": "https://www.instagram.com/reel/DhnRpUVgv90/",
       "youtube_short_url": "https://youtu.be/Lx6CUY3GMzk"
+    },
+    {
+      "date": "2027-01-01",
+      "ist_date": "2027-01-01",
+      "ts": "2027-01-01T13:00:08.848575+00:00",
+      "published_utc": "2027-01-01T13:00:08.848575+00:00",
+      "from_staged": true,
+      "topic": "lion",
+      "title": "Why You Should Never Approach a Lion",
+      "hook_style": "wait_for_twist",
+      "source": "pixabay",
+      "clips": 1,
+      "vision_score": 9,
+      "instagram_url": "https://www.instagram.com/reel/Dhp2cOHhVyp/",
+      "youtube_short_url": "https://youtu.be/5oVaDbsgeyE"
     }
   ],
   "long_videos": []
